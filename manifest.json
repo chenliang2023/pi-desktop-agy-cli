@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "id": "local.agy-cli",
+  "name": "AGY CLI",
+  "version": "0.3.0",
+  "description": "Run local AGY tasks in the background and inspect their results in a task monitor.",
+  "author": "Local",
+  "main": "main.js",
+  "i18n": {
+    "en": {
+      "name": "AGY CLI",
+      "description": "Run the locally installed AGY CLI from PI-Desktop with a selectable model, one proxy setting, an Agent tool, and an operation skill.",
+      "safetyNotes": "Runs the local AGY executable only. It never starts an HTTP server or exposes your AGY account to other clients. AGY must be logged in locally first. Agent and ACP calls automatically approve AGY tool requests by default, including requests that can modify local files or configuration."
+    },
+    "zh-CN": {
+      "name": "AGY CLI",
+      "description": "在 PI-Desktop 中选择默认模型并通过代理设置受控调用本机 AGY CLI。",
+      "safetyNotes": "仅调用本机 AGY 可执行文件，不启动 HTTP 服务，也不向其他客户端暴露 AGY 账号。必须先在本机登录。Agent 和 ACP 调用默认自动批准 AGY 的工具请求，包括可能修改本地文件和配置的请求。"
+    }
+  },
+  "safetyNotes": "Runs the local AGY executable only. No HTTP server or shared account endpoint is created. AGY must be logged in locally first. Agent and ACP calls default to --dangerously-skip-permissions, which automatically approves AGY tool requests and can modify local files or configuration.",
+  "engines": {
+    "piDesktop": ">=0.22.0"
+  },
+  "permissions": ["agent.tool.register", "agent.prompt.inject", "ui.view"],
+  "contributes": {
+    "commands": [{ "id": "agy-cli.tasks", "title": "AGY: Task Monitor", "keywords": ["AGY", "Antigravity", "任务", "监控"] }],
+    "views": [{ "id": "agy-cli-monitor", "title": "Antigravity", "icon": "terminal", "entry": "renderer/index.html", "order": 43 }],
+    "settings": [
+      {
+        "key": "model",
+        "title": "AGY default model",
+        "type": "select",
+        "default": "gemini-4-hydrogen-medium",
+        "enum": [
+          { "value": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen (High)" },
+          { "value": "gemini-4-hydrogen-xhigh", "label": "Gemini 4 Hydrogen (XHigh)" },
+          { "value": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen (Medium)" },
+          { "value": "gemini-4-hydrogen-low", "label": "Gemini 4 Hydrogen (Low)" },
+          { "value": "gemini-3.8-flash-high", "label": "Gemini 3.8 Flash (High)" },
+          { "value": "gemini-3.8-flash-medium", "label": "Gemini 3.8 Flash (Medium)" },
+          { "value": "gemini-3.8-flash-low", "label": "Gemini 3.8 Flash (Low)" },
+          { "value": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6 (Thinking)" },
+          { "value": "claude-opus-4-6-thinking", "label": "Claude Opus 4.6 (Thinking)" },
+          { "value": "gpt-oss-120b-medium", "label": "GPT-OSS 120B (Medium)" }
+        ]
+      },
+      {
+        "key": "proxyUrl",
+        "title": "AGY proxy URL (empty for direct)",
+        "type": "string",
+        "default": "http://127.0.0.1:7897"
+      }
+    ],
+    "agentTools": [
+      {
+        "name": "agy",
+        "description": "Run the local AGY CLI through a validated action allowlist. AGY must already be logged in locally. The model and proxy come from plugin settings.",
+        "risk": "high"
+      }
+    ],
+    "skills": [
+      {
+        "name": "agy-operations",
+        "description": "Run local AGY development tasks and check, report, or stop background jobs by ID.",
+        "path": "skills/agy-operations.md"
+      }
+    ]
+  },
+  "activationEvents": ["onStartup", "onCommand:agy-cli.tasks"]
+}

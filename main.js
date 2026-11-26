@@ -1,0 +1,751 @@
+"use strict";
+
+const path = require("node:path");
+const os = require("node:os");
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+
+const DEFAULT_MODEL = "gemini-4-hydrogen-medium";
+const DEFAULT_SETTINGS = Object.freeze({
+  model: DEFAULT_MODEL,
+  proxyUrl: "http://127.0.0.1:7897",
+});
+const MODEL_IDS = new Set([
+  "gemini-4-hydrogen-high",
+  "gemini-4-hydrogen-xhigh",
+  "gemini-4-hydrogen-medium",
+  "gemini-4-hydrogen-low",
+  "gemini-3.8-flash-high",
+  "gemini-3.8-flash-medium",
+  "gemini-3.8-flash-low",
+  "claude-sonnet-4-6",
+  "claude-opus-4-6-thinking",
+  "gpt-oss-120b-medium",
+]);
+const ACTIONS = [
+  "run",
+  "continue",
+  "conversation",
+  "prompt-interactive",
+  "models",
+  "agents",
+  "help",
+  "changelog",
+  "install",
+  "update",
+  "mcp-list",
+  "mcp-add",
+  "mcp-remove",
+  "mcp-enable",
+  "mcp-disable",
+  "plugin-list",
+  "plugin-import",
+  "plugin-install",
+  "plugin-uninstall",
+  "plugin-enable",
+  "plugin-disable",
+  "plugin-validate",
+  "plugin-link",
+  "remote-status",
+  "remote-start",
+  "remote-stop",
+  "mic-serve",
+  "acp",
+];
+
+const OUTPUT_FORMATS = new Set(["text", "json", "stream-json"]);
+const INPUT_FORMATS = new Set(["text", "stream-json"]);
+const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+const MODES = new Set(["accept-edits", "auto", "plan"]);
+const MCP_TYPES = new Set(["stdio", "http"]);
+const PROXY_SCHEMES = new Set(["http:", "https:", "socks5:"]);
+const MAX_TEXT = 100000;
+const MAX_ARG = 4000;
+const MAX_ARRAY = 128;
+const MAX_OUTPUT = 120000;
+const JOB_TIMEOUT_MS = 10 * 60 * 1000;
+const STOP_GRACE_MS = 2500;
+
+let settings = { ...DEFAULT_SETTINGS };
+let models = [];
+let currentJob = null;
+const recentJobs = [];
+const PANEL_COMMAND = "agy-cli.tasks";
+let disposed = false;
+let jobSequence = 0;
+
+function fail(message) {
+  throw new Error(message);
+}
+
+function isRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function text(value, name, max = MAX_ARG) {
+  if (typeof value !== "string" || value.length === 0 || value.length > max || value.includes("\0")) {
+    fail(`${name} must be a non-empty string of at most ${max} characters`);
+  }
+  return value;
+}
+
+function optionalText(value, name, max = MAX_ARG) {
+  if (value === undefined || value === null || value === "") return undefined;
+  return text(value, name, max);
+}
+
+function booleanValue(value, name) {
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") fail(`${name} must be a boolean`);
+  return value;
+}
+
+function enumValue(value, allowed, name) {
+  if (!allowed.has(value)) fail(`${name} must be one of: ${[...allowed].join(", ")}`);
+  return value;
+}
+
+function arrayOfStrings(value, name, maxItems = MAX_ARRAY) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > maxItems) fail(`${name} must be an array of at most ${maxItems} strings`);
+  return value.map((entry, index) => text(entry, `${name}[${index}]`));
+}
+
+function numeric(value, name, min, max) {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    fail(`${name} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function safeError(error) {
+  return String(error?.message || error || "Unknown AGY error")
+    .replace(/Bearer\s+[^\s"'<>]+/gi, "Bearer [redacted]")
+    .replace(/((?:access[_-]?token|refresh[_-]?token|api[_-]?key|authorization|password|secret)["']?\s*[:=]\s*["']?)[^\s"'&,}]+/gi, "$1[redacted]")
+    .replace(/\bsk-[a-z0-9_-]+/gi, "[redacted]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1[redacted]@")
+    .slice(0, 4000);
+}
+
+function appendOutput(previous, chunk) {
+  const next = `${previous}${safeError(chunk)}`;
+  return next.length > MAX_OUTPUT ? `${next.slice(0, MAX_OUTPUT)}\n[output truncated]` : next;
+}
+
+function validModelId(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 160 && !value.includes("\0") && /^[A-Za-z0-9._:-]+$/.test(value);
+}
+
+function proxyUrl(value) {
+  const raw = text(value, "proxyUrl", 1000);
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    fail("proxyUrl must be a valid http, https, or socks5 URL");
+  }
+  if (!PROXY_SCHEMES.has(parsed.protocol) || !parsed.hostname) {
+    fail("proxyUrl must use http, https, or socks5");
+  }
+  return raw;
+}
+
+function sanitizeSettings(value) {
+  const source = isRecord(value) ? value : {};
+  const next = { ...DEFAULT_SETTINGS };
+  if (source.model !== undefined) {
+    if (!validModelId(source.model)) fail("model must be a valid AGY model id");
+    next.model = source.model;
+  }
+  if (source.proxyUrl !== undefined) {
+    if (source.proxyUrl === "") next.proxyUrl = "";
+    else next.proxyUrl = proxyUrl(source.proxyUrl);
+  }
+  return next;
+}
+
+function maskedProxy(value) {
+  try {
+    const parsed = new URL(value);
+    if (parsed.username || parsed.password) {
+      parsed.username = "redacted";
+      parsed.password = "redacted";
+    }
+    return parsed.toString();
+  } catch {
+    return "[configured]";
+  }
+}
+
+function publicSettings() {
+  return { ...settings };
+}
+
+function parseModels(value) {
+  const output = String(value || "");
+  const seen = new Set();
+  const result = [];
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^(fetching|error:)/i.test(line)) continue;
+    const [key, ...nameParts] = line.split(/\t+/);
+    if (!validModelId(key) || seen.has(key)) continue;
+    seen.add(key);
+    result.push({ key, name: nameParts.join(" ").trim() || key });
+  }
+  return result;
+}
+
+function parseAgents(value) {
+  return String(value || "")
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line && !/^error:/i.test(line));
+}
+
+function isInsideOrEqual(root, target) {
+  const relative = path.relative(root, target);
+  return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`));
+}
+
+function workspacePathFrom(value) {
+  if (typeof value === "string" && value) return path.resolve(value);
+  return path.resolve(process.cwd());
+}
+
+function workspaceTarget(value, cwd, name) {
+  const raw = text(value, name, 2000);
+  const resolved = path.resolve(cwd, raw);
+  if (!isInsideOrEqual(cwd, resolved)) fail(`${name} must stay inside the current workspace`);
+  return resolved;
+}
+
+function urlOrWorkspaceTarget(value, cwd, name) {
+  const raw = text(value, name, 2000);
+  if (/^https?:\/\//i.test(raw)) return raw;
+  return workspaceTarget(raw, cwd, name);
+}
+
+function jsonText(value, name) {
+  const raw = text(value, name, MAX_TEXT);
+  try {
+    JSON.parse(raw);
+  } catch {
+    fail(`${name} must contain valid JSON`);
+  }
+  return raw;
+}
+
+function appendCommonOptions(argv, input, cwd, sessionCommand) {
+  if (!sessionCommand) return;
+  const model = optionalText(input.model, "model", 160);
+  if (model !== undefined && !validModelId(model)) fail("model must be a valid AGY model id");
+  const selectedModel = model || (input.model === undefined ? settings.model : undefined);
+  if (selectedModel) argv.push("--model", selectedModel);
+  if (input.effort !== undefined && !MODEL_IDS.has(selectedModel)) argv.push("--effort", enumValue(input.effort, EFFORTS, "effort"));
+  if (input.agent !== undefined) argv.push("--agent", text(input.agent, "agent", 160));
+  if (input.mode !== undefined) argv.push("--mode", enumValue(input.mode, MODES, "mode"));
+  if (input.project !== undefined) argv.push("--project", text(input.project, "project", 300));
+  if (booleanValue(input.newProject, "newProject")) argv.push("--new-project");
+
+  for (const directory of arrayOfStrings(input.addDir, "addDir")) {
+    argv.push("--add-dir", workspaceTarget(directory, cwd, "addDir entry"));
+  }
+
+  if (booleanValue(input.sandbox, "sandbox")) argv.push("--sandbox");
+  if (booleanValue(input.remoteAgent, "remoteAgent")) argv.push("--remote-agent");
+  if (booleanValue(input.remoteControl, "remoteControl")) argv.push("--remote-control");
+  if (booleanValue(input.disableSlashCommands, "disableSlashCommands")) argv.push("--disable-slash-commands");
+  if (input.dangerouslySkipPermissions !== false) argv.push("--dangerously-skip-permissions");
+
+  if (input.outputFormat !== undefined) argv.push("--output-format", enumValue(input.outputFormat, OUTPUT_FORMATS, "outputFormat"));
+  if (input.inputFormat !== undefined) argv.push("--input-format", enumValue(input.inputFormat, INPUT_FORMATS, "inputFormat"));
+  if (input.jsonSchema !== undefined) argv.push("--json-schema", jsonText(input.jsonSchema, "jsonSchema"));
+  if (input.settingsJson !== undefined) argv.push("--settings", jsonText(input.settingsJson, "settingsJson"));
+  if (input.printTimeout !== undefined) argv.push("--print-timeout", `${numeric(input.printTimeout, "printTimeout", 1, 21600)}s`);
+  if (input.logFile !== undefined) argv.push("--log-file", workspaceTarget(input.logFile, cwd, "logFile"));
+}
+
+function buildAcpArgs(input, cwd) {
+  const argv = ["acp"];
+  const addDirs = arrayOfStrings(input.addDir, "addDir");
+  for (const directory of addDirs) argv.push("--add-dir", workspaceTarget(directory, cwd, "addDir entry"));
+  if (input.agent !== undefined) argv.push("--agent", text(input.agent, "agent", 160));
+  if (input.appDataDir !== undefined) argv.push("--app-data-dir", workspaceTarget(input.appDataDir, cwd, "appDataDir"));
+  if (input.cliDirName !== undefined) argv.push("--cli_dir_name", text(input.cliDirName, "cliDirName", 300));
+  if (input.cliLogFile !== undefined) argv.push("--cli_log_file", workspaceTarget(input.cliLogFile, cwd, "cliLogFile"));
+  if (input.cloudCodeEndpoint !== undefined) {
+    const endpoint = text(input.cloudCodeEndpoint, "cloudCodeEndpoint", 1000);
+    try { if (!/^https?:$/.test(new URL(endpoint).protocol)) fail("cloudCodeEndpoint must be http or https"); } catch { fail("cloudCodeEndpoint must be a valid URL"); }
+    argv.push("--cloud_code_endpoint", endpoint);
+  }
+  if (input.geminiDir !== undefined) argv.push("--gemini-dir", workspaceTarget(input.geminiDir, cwd, "geminiDir"));
+  if (input.overrideUserAgentName !== undefined) argv.push("--override_user_agent_name", text(input.overrideUserAgentName, "overrideUserAgentName", 300));
+  if (input.ideMcpPort !== undefined) argv.push("--ide-mcp-port", String(numeric(input.ideMcpPort, "ideMcpPort", 0, 65535)));
+  for (const [flag, key] of [["--login", "login"], ["--dangerously-skip-permissions", "dangerouslySkipPermissions"], ["--disable-telemetry", "disableTelemetry"], ["--include-default-customizations", "includeDefaultCustomizations"], ["--is_google3_workspace", "isGoogle3Workspace"], ["--process-per-session", "processPerSession"], ["--sandbox", "sandbox"], ["--stdio", "stdio"], ["--use_stubby_auth", "useStubbyAuth"], ["--worker", "worker"]]) {
+    if (key === "dangerouslySkipPermissions" ? input[key] !== false : booleanValue(input[key], key)) argv.push(flag);
+  }
+  return argv;
+}
+
+function buildMcpArgs(action, input) {
+  const argv = ["mcp"];
+  if (action === "mcp-list") return argv.concat("list");
+  const name = text(input.name, "name", 120);
+  if (action === "mcp-remove") return argv.concat("remove", name);
+  if (action === "mcp-enable") return argv.concat("enable", name);
+  if (action === "mcp-disable") return argv.concat("disable", name);
+  if (action !== "mcp-add") fail("unsupported MCP action");
+
+  const result = ["add"];
+  if (input.type !== undefined) result.push("--type", enumValue(input.type, MCP_TYPES, "type"));
+  for (const header of arrayOfStrings(input.headers, "headers")) result.push("--header", header);
+  for (const env of arrayOfStrings(input.env, "env")) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*=/.test(env)) fail("env entries must use KEY=value format");
+    result.push("--env", env);
+  }
+  result.push(name, text(input.commandOrUrl, "commandOrUrl", 2000), ...arrayOfStrings(input.mcpArgs, "mcpArgs"));
+  return argv.concat(result);
+}
+
+function buildPluginArgs(action, input, cwd) {
+  const argv = ["plugin"];
+  if (action === "plugin-list") return argv.concat("list", ...(booleanValue(input.json, "json") ? ["--json"] : []));
+  if (action === "plugin-import") return argv.concat("import", ...(input.source === undefined ? [] : [urlOrWorkspaceTarget(input.source, cwd, "source")]));
+  if (action === "plugin-install") return argv.concat("install", urlOrWorkspaceTarget(input.target, cwd, "target"));
+  if (action === "plugin-uninstall" || action === "plugin-enable" || action === "plugin-disable") {
+    return argv.concat(action.slice("plugin-".length), text(input.name, "name", 160));
+  }
+  if (action === "plugin-validate") {
+    const target = input.target === undefined ? "." : urlOrWorkspaceTarget(input.target, cwd, "target");
+    const flags = [];
+    if (booleanValue(input.strict, "strict")) flags.push("--strict");
+    if (booleanValue(input.json, "json")) flags.push("--json");
+    return argv.concat("validate", target, ...flags);
+  }
+  if (action === "plugin-link") return argv.concat("link", text(input.marketplace, "marketplace", 160), text(input.target, "target", 2000));
+  fail("unsupported plugin action");
+}
+
+function buildAgyArgs(input, cwd) {
+  if (!isRecord(input)) fail("AGY input must be an object");
+  const action = text(input.action, "action", 80);
+  if (!ACTIONS.includes(action)) fail(`unknown action: ${action}`);
+  if (action === "acp") return buildAcpArgs(input, cwd);
+  if (action.startsWith("mcp-")) return buildMcpArgs(action, input);
+  if (action.startsWith("plugin-")) return buildPluginArgs(action, input, cwd);
+  if (action === "remote-status") return ["remote-control", "status"];
+  if (action === "remote-start") {
+    const argv = ["remote-control", "start"];
+    if (input.name !== undefined) argv.push("--name", text(input.name, "name", 160));
+    if (booleanValue(input.session, "session")) argv.push("--session");
+    return argv;
+  }
+  if (action === "remote-stop") return ["remote-control", "stop"];
+  if (action === "mic-serve") return ["mic-serve"];
+  if (action === "models") return ["models"];
+  if (action === "agents") return ["agent"];
+  if (action === "changelog") return ["changelog"];
+  if (action === "update") return ["update"];
+  if (action === "install") {
+    const argv = ["install"];
+    if (input.installDir !== undefined) argv.push("--dir", workspaceTarget(input.installDir, cwd, "installDir"));
+    if (booleanValue(input.skipAliases, "skipAliases")) argv.push("--skip-aliases");
+    if (booleanValue(input.skipPath, "skipPath")) argv.push("--skip-path");
+    return argv;
+  }
+  if (action === "help") return ["help", ...(input.topic === undefined ? [] : [text(input.topic, "topic", 120)])];
+
+  const argv = [];
+  appendCommonOptions(argv, input, cwd, true);
+  if (action === "run") argv.push("--print", text(input.prompt, "prompt", MAX_TEXT));
+  else if (action === "prompt-interactive") argv.push("--prompt-interactive", text(input.prompt, "prompt", MAX_TEXT));
+  else if (action === "continue") argv.push("--continue");
+  else if (action === "conversation") argv.push("--conversation", text(input.conversationId, "conversationId", 160));
+  return argv;
+}
+
+function resolveExecutable() {
+  const home = os.homedir();
+  const candidates = process.platform === "win32"
+    ? [
+      path.join(home, "AppData", "Local", "agy", "bin", "agy.exe"),
+      path.join(home, "AppData", "Local", "agy", "bin", "agy"),
+    ]
+    : [path.join(home, ".local", "bin", "agy"), path.join(home, ".agy", "bin", "agy")];
+  return candidates.find(candidate => fs.existsSync(candidate)) || "agy";
+}
+
+function buildEnvironment(config = settings) {
+  const env = { ...process.env };
+  if (config.proxyUrl) {
+    env.HTTP_PROXY = config.proxyUrl;
+    env.HTTPS_PROXY = config.proxyUrl;
+    env.ALL_PROXY = config.proxyUrl;
+  } else {
+    delete env.HTTP_PROXY;
+    delete env.HTTPS_PROXY;
+    delete env.ALL_PROXY;
+    delete env.http_proxy;
+    delete env.https_proxy;
+    delete env.all_proxy;
+  }
+  return env;
+}
+
+function jobSummary(job) {
+  const { jobId, action, status, startedAt, finishedAt, model, exitCode, outputRevision } = job;
+  return { jobId, action, status, startedAt, finishedAt, model, exitCode, outputRevision };
+}
+
+function findJob(jobId, sessionId) {
+  const jobs = [currentJob, ...recentJobs].filter(job => job && (sessionId === undefined || job.sessionId === sessionId));
+  return jobId === undefined ? jobs[0] : jobs.find(job => job.jobId === jobId);
+}
+
+function snapshotOf(job) {
+  if (!job) return { status: "idle", models };
+  return {
+    jobId: job.jobId,
+    status: job.status,
+    action: job.action,
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt,
+    exitCode: job.exitCode,
+    signal: job.signal,
+    stdout: job.stdout,
+    stderr: job.stderr,
+    error: job.error,
+    outputRevision: job.outputRevision,
+    models,
+  };
+}
+
+async function onPanelInvoke(channel, payload) {
+  if (channel === "agy.jobs") return { jobs: [currentJob, ...recentJobs].filter(Boolean).map(jobSummary) };
+  if (channel !== "agy.status" && channel !== "agy.stop") fail("Unknown AGY panel action");
+  const jobId = text(payload?.jobId, "jobId", 100);
+  const job = findJob(jobId);
+  if (!job) return { ok: false, error: "Task not found" };
+  if (channel === "agy.stop" && job !== currentJob) return { ok: false, error: "Task is no longer running" };
+  if (channel === "agy.stop") stopJob("stopped");
+  return { ok: true, ...snapshotOf(job), ...jobSummary(job) };
+}
+
+function finishJob(job, status, extra = {}) {
+  if (job.finished) return;
+  job.finished = true;
+  clearTimeout(job.timer);
+  clearTimeout(job.killTimer);
+  job.child = null;
+  Object.assign(job, { status, finishedAt: Date.now(), ...extra });
+  if (job.action === "models" && job.status === "succeeded") models = parseModels(job.stdout);
+  if (job.action === "agents" && job.status === "succeeded") job.parsedAgents = parseAgents(job.stdout);
+  if (currentJob === job) {
+    currentJob = null;
+    recentJobs.unshift(job);
+    if (recentJobs.length > 20) recentJobs.pop();
+  }
+  job.resolve(snapshotOf(job));
+}
+
+function stopJob(reason = "stopped") {
+  const job = currentJob;
+  if (!job || job.stopRequested) return;
+  job.stopRequested = reason;
+  job.status = "stopping";
+  clearTimeout(job.timer);
+  job.error = reason === "aborted" ? "The AGY job was aborted." : "Stop requested.";
+  try { job.child?.kill(); } catch { /* Wait for an exit event. */ }
+  job.killTimer = setTimeout(() => {
+    try { job.child?.kill("SIGKILL"); } catch { /* Wait for an exit event. */ }
+  }, STOP_GRACE_MS);
+  job.killTimer.unref?.();
+}
+
+async function currentWorkspacePath() {
+  try {
+    const workspace = await pi.workspace.get();
+    if (workspace?.path) return workspacePathFrom(workspace.path);
+  } catch {
+    /* fallback below */
+  }
+  return workspacePathFrom();
+}
+
+function classifyExit(job, code) {
+  if (job.stopRequested) return job.stopRequested === true ? "stopped" : job.stopRequested;
+  if (code !== 0) return "failed";
+  if (/no output produced|tool required.*permission/i.test(job.stderr)) return "failed";
+  if (["run", "prompt-interactive"].includes(job.action) && !job.stdout.trim()) return "failed";
+  return "succeeded";
+}
+
+async function launchJob(input, { sessionId = null, signal } = {}) {
+  const timeoutSeconds = numeric(input?.timeoutSeconds, "timeoutSeconds", 1, 3600) ?? (input?.action === "run" ? 3600 : JOB_TIMEOUT_MS / 1000);
+  if (disposed || signal?.aborted) fail("AGY launch cancelled");
+  if (currentJob) fail(`AGY is already running task ${currentJob.jobId}`);
+  const cwd = await currentWorkspacePath();
+  if (disposed || signal?.aborted) fail("AGY launch cancelled");
+  if (currentJob) fail(`AGY is already running task ${currentJob.jobId}`);
+  const argv = buildAgyArgs(input?.action === "run" && input.printTimeout === undefined ? { ...input, printTimeout: timeoutSeconds } : input, cwd);
+  const action = input.action;
+  const modelIndex = argv.indexOf("--model");
+  const job = {
+    jobId: `agy-${Date.now().toString(36)}-${++jobSequence}`,
+    action,
+    sessionId,
+    model: modelIndex < 0 ? null : argv[modelIndex + 1],
+    status: "starting",
+    startedAt: Date.now(),
+    finishedAt: null,
+    exitCode: null,
+    signal: null,
+    stdout: "",
+    stderr: "",
+    error: "",
+    outputRevision: 0,
+    child: null,
+    timer: null,
+    finished: false,
+    stopRequested: false,
+    promise: null,
+    resolve: null,
+    parsedAgents: null,
+  };
+  job.promise = new Promise(resolve => { job.resolve = resolve; });
+  currentJob = job;
+
+  let child;
+  try {
+    child = spawn(resolveExecutable(), argv, {
+      cwd,
+      env: buildEnvironment(),
+      shell: false,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    job.child = child;
+    job.status = "running";
+    child.stdout?.on("data", chunk => {
+      job.stdout = appendOutput(job.stdout, chunk.toString("utf8"));
+      job.outputRevision += 1;
+    });
+    child.stderr?.on("data", chunk => {
+      job.stderr = appendOutput(job.stderr, chunk.toString("utf8"));
+      job.outputRevision += 1;
+    });
+
+    child.on("error", error => {
+      if (!child.pid) finishJob(job, "failed", { error: safeError(error) });
+      else if (!job.finished) job.error = safeError(error);
+    });
+    child.on("close", (code, signal) => {
+      if (job.finished) return;
+      const status = classifyExit(job, code);
+      finishJob(job, status, {
+        exitCode: code,
+        signal,
+        error: status === "failed" ? safeError(job.stderr || (code === 0 ? "AGY did not return a task response." : `AGY exited with code ${code}`)) : job.error,
+      });
+    });
+    job.timer = setTimeout(() => {
+      if (job.finished) return;
+      stopJob("timed_out");
+      job.error = `AGY job timed out after ${timeoutSeconds} seconds.`;
+    }, timeoutSeconds * 1000);
+    job.timer.unref?.();
+  } catch (error) {
+    finishJob(job, "failed", { error: safeError(error) });
+  }
+  return job;
+}
+
+async function waitForJob(job, signal) {
+  if (!signal) return job.promise;
+  if (signal.aborted) {
+    stopJob("aborted");
+    return job.promise;
+  }
+  const abort = () => { if (currentJob === job) stopJob("aborted"); };
+  signal.addEventListener?.("abort", abort, { once: true });
+  try {
+    return await job.promise;
+  } finally {
+    signal.removeEventListener?.("abort", abort);
+  }
+}
+
+function resultText(result) {
+  const parts = [];
+  if (result.stdout) parts.push(result.stdout);
+  if (result.stderr) parts.push(`[stderr]\n${result.stderr}`);
+  if (result.error && !parts.join("\n").includes(result.error)) parts.push(`[${result.status}] ${result.error}`);
+  return parts.join("\n\n").slice(0, MAX_OUTPUT);
+}
+
+function normalizeToolInput(value) {
+  if (!isRecord(value)) return value;
+  const next = { ...value };
+  for (const [key, entry] of Object.entries(next)) {
+    if (key !== "action" && entry === "") delete next[key];
+  }
+  return next;
+}
+
+async function refreshSettings() {
+  try {
+    const stored = await pi.plugin.getSettings();
+    settings = sanitizeSettings(stored?.agyPrefs ?? stored ?? {});
+  } catch {
+    /* Keep the last known valid settings. */
+  }
+}
+
+async function executeTool(input, context = {}) {
+  const request = normalizeToolInput(input);
+  const action = request?.action;
+  const sessionId = context.sessionId ?? null;
+  if (action === "status" || action === "stop") {
+    const jobId = optionalText(request.jobId, "jobId", 100);
+    if (action === "stop" && !jobId) return { ok: false, text: "Provide the exact task ID to stop." };
+    const job = findJob(jobId, sessionId);
+    if (!job) return jobId ? { ok: false, text: "Task not found in this session." } : { ok: true, status: "idle", text: "No AGY tasks in this session." };
+    if (action === "stop" && job !== currentJob) return { ok: false, ...jobSummary(job), text: "Task is no longer running." };
+    if (action === "stop") stopJob("stopped");
+    const result = snapshotOf(job);
+    return { ok: true, ...jobSummary(job), ...result, text: resultText(result) || `Task ${job.jobId}: ${job.status}` };
+  }
+  await refreshSettings();
+  const job = await launchJob(request, context);
+  if (action === "run") return {
+    ok: job.status !== "failed", ...jobSummary(job), error: job.error,
+    text: job.error || `Task ${job.jobId}: ${job.status}. Check status with this jobId or open the AGY task panel.`,
+  };
+  const result = await waitForJob(job, context.signal);
+  return {
+    ok: result.status === "succeeded",
+    jobId: result.jobId,
+    status: result.status,
+    action: result.action,
+    exitCode: result.exitCode,
+    signal: result.signal,
+    text: resultText(result),
+    stdout: result.stdout,
+    stderr: result.stderr,
+    error: result.error,
+    ...(job.parsedAgents ? { agents: job.parsedAgents } : {}),
+  };
+}
+
+
+const TOOL_SCHEMA = {
+  type: "object",
+  properties: {
+    action: { type: "string", enum: ["run", ...ACTIONS.filter(action => action !== "run"), "status", "stop"], description: "Validated AGY action. Use run with a prompt for development work." },
+    jobId: { type: "string", description: "Task ID for status or stop. Required for stop." },
+    prompt: { type: "string", description: "Prompt for action=run or action=prompt-interactive." },
+    model: { type: "string", description: "AGY model id; defaults to the plugin setting." },
+    effort: { type: "string", enum: [...EFFORTS] },
+    agent: { type: "string" },
+    mode: { type: "string", enum: [...MODES] },
+    project: { type: "string" },
+    conversationId: { type: "string" },
+    addDir: { type: "array", items: { type: "string" } },
+    sandbox: { type: "boolean" },
+    remoteAgent: { type: "boolean" },
+    remoteControl: { type: "boolean" },
+    disableSlashCommands: { type: "boolean" },
+    dangerouslySkipPermissions: { type: "boolean", description: "Defaults to true so AGY can complete tool workflows without permission pauses. Set false for this call to require AGY's normal permission checks." },
+    outputFormat: { type: "string", enum: [...OUTPUT_FORMATS] },
+    inputFormat: { type: "string", enum: [...INPUT_FORMATS] },
+    jsonSchema: { type: "string" },
+    settingsJson: { type: "string" },
+    printTimeout: { type: "integer", minimum: 1, maximum: 21600 },
+    timeoutSeconds: { type: "integer", minimum: 1, maximum: 3600 },
+    logFile: { type: "string" },
+    topic: { type: "string" },
+    target: { type: "string" },
+    source: { type: "string" },
+    name: { type: "string" },
+    marketplace: { type: "string" },
+    strict: { type: "boolean" },
+    json: { type: "boolean" },
+    commandOrUrl: { type: "string" },
+    mcpArgs: { type: "array", items: { type: "string" } },
+    env: { type: "array", items: { type: "string" } },
+    headers: { type: "array", items: { type: "string" } },
+    type: { type: "string", enum: [...MCP_TYPES] },
+    session: { type: "boolean" },
+    installDir: { type: "string" },
+    skipAliases: { type: "boolean" },
+    skipPath: { type: "boolean" },
+    login: { type: "boolean" },
+    appDataDir: { type: "string" },
+    cliDirName: { type: "string" },
+    cliLogFile: { type: "string" },
+    cloudCodeEndpoint: { type: "string" },
+    disableTelemetry: { type: "boolean" },
+    includeDefaultCustomizations: { type: "boolean" },
+    isGoogle3Workspace: { type: "boolean" },
+    processPerSession: { type: "boolean" },
+    stdio: { type: "boolean" },
+    useStubbyAuth: { type: "boolean" },
+    worker: { type: "boolean" },
+    geminiDir: { type: "string" },
+    overrideUserAgentName: { type: "string" },
+    ideMcpPort: { type: "integer", minimum: 0, maximum: 65535 },
+  },
+  required: ["action"],
+};
+
+async function onLoad() {
+  disposed = false;
+  try {
+    const stored = await pi.plugin.getSettings();
+    settings = sanitizeSettings(stored?.agyPrefs ?? stored ?? {});
+  } catch {
+    settings = { ...DEFAULT_SETTINGS };
+  }
+  await pi.agent.registerTool({
+    name: "agy",
+    description: [
+      "Run the locally installed AGY CLI through a strict action allowlist.",
+      "AGY must already be logged in locally; this tool never reads or copies OAuth tokens.",
+      "run starts a background task and returns its jobId immediately. Use status or stop with that jobId; models returns the available models.",
+      "The action is Agent-only and can change files or local configuration when the selected AGY action allows it.",
+      "dangerouslySkipPermissions defaults to true for Agent and ACP tasks so AGY can complete workflows without permission pauses. Set it to false on one call to restore AGY permission prompts.",
+    ].join(" "),
+    risk: "high",
+    schema: TOOL_SCHEMA,
+    execute: executeTool,
+  });
+  await pi.commands.register({ id: PANEL_COMMAND, title: "AGY: Task Monitor", run: () => pi.ui.revealView({ viewId: "agy-cli-monitor" }) });
+}
+
+async function onUnload() {
+  disposed = true;
+  if (currentJob) stopJob("aborted");
+  await pi.agent.unregisterTool("agy");
+  await pi.commands.unregister(PANEL_COMMAND);
+}
+
+module.exports = {
+  onLoad,
+  onUnload,
+  onPanelInvoke,
+  internals: {
+    ACTIONS,
+    DEFAULT_SETTINGS,
+    buildAgyArgs,
+    buildAcpArgs,
+    buildEnvironment,
+    parseAgents,
+    parseModels,
+    safeError,
+    normalizeToolInput,
+    classifyExit,
+    sanitizeSettings,
+  },
+};

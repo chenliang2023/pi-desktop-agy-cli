@@ -1,0 +1,45 @@
+# AGY CLI for PI-Desktop
+
+`local.agy-cli` runs the local AGY executable from PI-Desktop. It provides an Agent tool, a task monitor, model and proxy settings, and an operation skill.
+
+## Before use
+
+1. Log in to AGY locally in a terminal: `agy acp --login`.
+2. Choose a default AGY model in PI-Desktop plugin settings.
+3. Leave the proxy URL as `http://127.0.0.1:7897`, replace it with the proxy AGY should use, or set it to an empty string for direct connection.
+4. Ask the Agent to use the `agy` tool for the requested task. The `agy-operations` skill covers actions and safety checks.
+
+The plugin refreshes model and proxy settings before each tool call. It never reads or stores OAuth tokens; login remains inside AGY.
+
+## Automatic permissions
+
+Agent and ACP tasks pass `--dangerously-skip-permissions` by default so AGY does not pause for each tool approval. This automatically approves AGY tool requests, including file writes and commands. Use it only for work the user explicitly requested, in the intended workspace, and review the scope. Set `dangerouslySkipPermissions: false` on one call to restore AGY's normal permission prompts. Read-only CLI actions such as `models` do not need the permission-bypass flag.
+
+## Supported actions
+
+The `agy` Agent tool uses a validated action allowlist instead of a shell command string. It covers local prompts and sessions, model and agent listing, help/changelog/update/install, MCP and plugin management, ACP, microphone serving, and remote-control commands. Arguments are passed as separate `spawn` argv entries with `shell: false`.
+
+`run` returns a `jobId` immediately. In the submitting session, use `{ "action": "status", "jobId": "…" }` to check that task, or `{ "action": "status" }` to check the latest one. Use `{ "action": "stop", "jobId": "…" }` to request cancellation. Open **AGY: Task Monitor** from the command palette to reveal the **Antigravity** tab in the right work pane.
+
+`run` defaults to a one-hour execution budget. Other commands remain synchronous and subject to the host's tool timeout. Only one AGY process is launched at a time by the plugin. Output is bounded, and the last 20 completed tasks are kept in memory. Closing the panel does not stop the job; reloading or unloading the plugin clears the monitor and does not resume tasks. A permission-denied or empty-output run is not a success, even if AGY exits with code 0.
+
+## Safety boundary
+
+- The monitor can inspect and stop tasks across sessions, but cannot submit commands. It previews stdout as Markdown with a raw-text option. HTML is escaped, links cannot open, and images do not load. Diagnostics remain plain text. The plugin provides no HTTP API or reverse proxy.
+- The plugin invokes only the local `agy` executable and does not expose the account to another client.
+- The executable path is auto-detected; commands are spawned without a shell.
+- Workspace paths passed through `addDir`, plugin targets, log paths, and ACP directories are confined to the current workspace.
+- Output is length-limited and common tokens, API keys, and proxy credentials are redacted.
+- The AGY process has the local account's capabilities. Automatic approval can allow AGY to change files or local configuration, so review prompts and workspace scope carefully.
+- The proxy is an outbound setting for the local AGY process, not a reverse proxy.
+
+## Development
+
+```powershell
+node --test agy-cli/tests/*.test.cjs
+node --check agy-cli/main.js
+```
+
+Use PI-Desktop `PluginCheck` and `PluginPack` with `directory: "agy-cli"`. Version `0.3.0` requires PI-Desktop `>=0.22.0` and replaces `ui.panel` with `ui.view`, which needs approval when updating.
+
+Markdown previews use the bundled browser build of `markdown-it` 15.0.3 (MIT); its license is in `renderer/markdown-it.LICENSE.txt`.
