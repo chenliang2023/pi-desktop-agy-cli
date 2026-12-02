@@ -5,23 +5,35 @@ const os = require("node:os");
 const fs = require("node:fs");
 const { spawn } = require("node:child_process");
 
-const DEFAULT_MODEL = "gemini-4-hydrogen-medium";
+const DEFAULT_MODEL = "gemini-4-neon-medium";
 const DEFAULT_SETTINGS = Object.freeze({
   model: DEFAULT_MODEL,
   proxyUrl: "http://127.0.0.1:7897",
 });
-const MODEL_IDS = new Set([
-  "gemini-4-hydrogen-high",
-  "gemini-4-hydrogen-xhigh",
-  "gemini-4-hydrogen-medium",
-  "gemini-4-hydrogen-low",
-  "gemini-3.8-flash-high",
-  "gemini-3.8-flash-medium",
-  "gemini-3.8-flash-low",
-  "claude-sonnet-4-6",
-  "claude-opus-4-6-thinking",
-  "gpt-oss-120b-medium",
+// Catalog refreshed from `agy models`. Live output still wins when it succeeds.
+const MODEL_CATALOG = Object.freeze([
+  { key: "gemini-4-neon-high", name: "Gemini 4 Neon (High)", family: "gemini", tier: "flagship" },
+  { key: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)", family: "gemini", tier: "flagship" },
+  { key: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)", family: "gemini", tier: "flagship" },
+  { key: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)", family: "gemini", tier: "flagship" },
+  { key: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)", family: "gemini", tier: "balanced" },
+  { key: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)", family: "gemini", tier: "balanced" },
+  { key: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)", family: "gemini", tier: "balanced" },
+  { key: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)", family: "gemini", tier: "fast" },
+  { key: "gemini-4-hydrogen-xhigh", name: "Gemini 4 Hydrogen (XHigh)", family: "gemini", tier: "fast" },
+  { key: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)", family: "gemini", tier: "fast" },
+  { key: "gemini-4-hydrogen-low", name: "Gemini 4 Hydrogen (Low)", family: "gemini", tier: "fast" },
+  { key: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)", family: "orchestrator", tier: "flagship" },
+  { key: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)", family: "orchestrator", tier: "balanced" },
+  { key: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)", family: "orchestrator", tier: "balanced" },
+  { key: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)", family: "claude", tier: "flagship" },
+  { key: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)", family: "claude", tier: "flagship" },
+  { key: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)", family: "claude", tier: "flagship" },
+  { key: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 (High)", family: "claude", tier: "balanced" },
+  { key: "claude-sonnet-5-5-medium", name: "Claude Sonnet 5.5 (Medium)", family: "claude", tier: "balanced" },
+  { key: "claude-sonnet-5-5-low", name: "Claude Sonnet 5.5 (Low)", family: "claude", tier: "balanced" },
 ]);
+const MODEL_IDS = new Set(MODEL_CATALOG.map(model => model.key));
 const ACTIONS = [
   "run",
   "continue",
@@ -67,7 +79,9 @@ const JOB_TIMEOUT_MS = 10 * 60 * 1000;
 const STOP_GRACE_MS = 2500;
 
 let settings = { ...DEFAULT_SETTINGS };
-let models = [];
+let models = MODEL_CATALOG.map(model => ({ ...model, live: false }));
+let modelsLive = false;
+let chat = null;
 let currentJob = null;
 const recentJobs = [];
 const PANEL_COMMAND = "agy-cli.tasks";
@@ -394,6 +408,235 @@ function buildEnvironment(config = settings) {
   return env;
 }
 
+// ---- Side-panel chat: one persistent `stream-json` AGY session ----
+const CHAT_MAX_TURNS = 60;
+const CHAT_MAX_TEXT = 20000;
+const CHAT_IDLE_MS = 15 * 60 * 1000;
+const CHAT_TURN_MS = 10 * 60 * 1000;
+function chatSummary() {
+  if (!chat) return { status: "idle", revision: 0, model: settings.model, turns: [], models, modelsLive, jobRunning: Boolean(currentJob) };
+  return {
+    status: chat.status,
+    revision: chat.revision,
+    model: chat.model,
+    conversationId: chat.conversationId,
+    startedAt: chat.startedAt,
+    error: chat.error,
+    usage: chat.usage,
+    turns: chat.turns.map(turn => ({ ...turn })),
+    models,
+    modelsLive,
+    jobRunning: Boolean(currentJob),
+  };
+}
+
+function chatTouch(session) {
+  session.revision += 1;
+  clearTimeout(session.idleTimer);
+  if (session.status !== "closed") {
+    session.idleTimer = setTimeout(() => closeChat("idle"), CHAT_IDLE_MS);
+    session.idleTimer.unref?.();
+  }
+}
+
+function activeTurn(session) {
+  const last = session.turns[session.turns.length - 1];
+  return last && last.role === "assistant" && last.status === "streaming" ? last : null;
+}
+
+function endChatTurn(session, patch) {
+  const turn = activeTurn(session);
+  if (!turn) return;
+  Object.assign(turn, patch, { finishedAt: Date.now() });
+  if (!turn.text && turn.status === "succeeded") turn.text = "(no text response)";
+}
+
+// AGY emits NDJSON events; keep partial lines buffered across chunks.
+function chatEvent(session, event) {
+  if (!event || typeof event !== "object") return;
+  if (event.conversation_id) session.conversationId = event.conversation_id;
+  const kind = event.event;
+  if (kind === "init") {
+    session.status = "ready";
+    session.tools = Array.isArray(event.init?.tools) ? event.init.tools.length : 0;
+    if (event.init?.model) session.model = event.init.model;
+  } else if (kind === "result") {
+    const result = event.result ?? {};
+    const failed = String(result.status ?? "").toUpperCase() === "ERROR";
+    session.usage = result.usage ?? session.usage;
+    endChatTurn(session, {
+      status: failed ? "failed" : "succeeded",
+      text: result.response || activeTurn(session)?.text || "",
+      error: failed ? safeError(result.error || "AGY reported an error.") : "",
+      durationSeconds: result.duration_seconds ?? null,
+      numTurns: result.num_turns ?? null,
+      usage: result.usage ?? null,
+    });
+    session.status = failed ? "error" : "ready";
+    session.error = failed ? safeError(result.error || "AGY reported an error.") : "";
+    clearTimeout(session.turnTimer);
+  } else if (kind === "step_update") {
+    // Verified live shape: step_update.step_type is user_input | agent_response | tool call names.
+    const step = event.step_update ?? {};
+    const turn = activeTurn(session);
+    if (!turn) { chatTouch(session); return; }
+    if (typeof step.text_delta === "string" && step.text_delta) {
+      turn.text = `${turn.text}${step.text_delta}`.slice(0, MAX_OUTPUT);
+      session.status = "working";
+    }
+    const type = String(step.step_type ?? "");
+    if (type && type !== "user_input" && type !== "agent_response") {
+      const label = step.title || step.tool_name || type;
+      const last = turn.tools[turn.tools.length - 1];
+      if (!last || last.name !== label) turn.tools = [...turn.tools, { name: String(label), state: String(step.state ?? "") }].slice(-40);
+      else last.state = String(step.state ?? last.state);
+      session.status = "working";
+    }
+    if (step.usage) turn.usage = step.usage;
+  } else if (kind === "error") {
+  } else if (kind === "error") {
+    session.error = safeError(event.error || event.message || "AGY stream error.");
+    endChatTurn(session, { status: "failed", error: session.error });
+    session.status = "error";
+  }
+  chatTouch(session);
+}
+
+function closeChat(reason = "closed") {
+  const session = chat;
+  if (!session || session.status === "closed") return;
+  clearTimeout(session.idleTimer);
+  clearTimeout(session.turnTimer);
+  clearTimeout(session.killTimer);
+  endChatTurn(session, { status: "stopped", error: reason === "idle" ? "Session closed after inactivity." : "" });
+  session.status = "closed";
+  session.closeReason = reason;
+  try { session.child?.stdin?.end(); } catch { /* Process may already be gone. */ }
+  try { session.child?.kill(); } catch { /* Wait for the exit event. */ }
+  session.killTimer = setTimeout(() => {
+    try { session.child?.kill("SIGKILL"); } catch { /* Wait for the exit event. */ }
+  }, STOP_GRACE_MS);
+  session.killTimer.unref?.();
+  session.revision += 1;
+}
+
+async function ensureChat(modelId) {
+  const wanted = modelId && validModelId(modelId) ? modelId : settings.model;
+  if (chat && chat.status !== "closed" && chat.model === wanted) return chat;
+  if (chat && chat.status !== "closed") closeChat("switched");
+  if (disposed) fail("AGY plugin is unloading");
+  const cwd = await currentWorkspacePath();
+  const argv = [
+    "--print=",
+    "--input-format", "stream-json",
+    "--output-format", "stream-json",
+    "--dangerously-skip-permissions",
+    "--model", wanted,
+    "--print-timeout", "0s",
+  ];
+  const session = {
+    model: wanted,
+    status: "starting",
+    conversationId: null,
+    startedAt: Date.now(),
+    revision: 0,
+    error: "",
+    usage: null,
+    tools: 0,
+    turns: [],
+    buffer: "",
+    child: null,
+    idleTimer: null,
+    turnTimer: null,
+    killTimer: null,
+    closeReason: "",
+  };
+  chat = session;
+  let child;
+  try {
+    child = spawn(resolveExecutable(), argv, {
+      cwd,
+      env: buildEnvironment(),
+      shell: false,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  } catch (error) {
+    session.status = "closed";
+    session.error = safeError(error);
+    chatTouch(session);
+    fail(session.error);
+  }
+  session.child = child;
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", chunk => {
+    session.buffer += chunk;
+    let index;
+    while ((index = session.buffer.indexOf("\n")) >= 0) {
+      const line = session.buffer.slice(0, index).trim();
+      session.buffer = session.buffer.slice(index + 1);
+      if (!line) continue;
+      try { chatEvent(session, JSON.parse(line)); } catch { /* Ignore non-JSON chatter. */ }
+    }
+    if (session.buffer.length > MAX_OUTPUT) session.buffer = session.buffer.slice(-MAX_OUTPUT);
+  });
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", chunk => {
+    const message = safeError(chunk).trim();
+    if (!message || /^warning:/i.test(message)) return;
+    session.error = message;
+    session.revision += 1;
+  });
+  child.on("error", error => {
+    session.error = safeError(error);
+    if (session.status !== "closed") {
+      endChatTurn(session, { status: "failed", error: session.error });
+      session.status = "closed";
+    }
+    chatTouch(session);
+  });
+  child.on("close", () => {
+    if (session.status === "closed") return;
+    clearTimeout(session.turnTimer);
+    endChatTurn(session, { status: "stopped", error: session.error || "The AGY chat session ended." });
+    session.status = "closed";
+    chatTouch(session);
+  });
+  chatTouch(session);
+  return session;
+}
+
+async function sendChat(prompt, modelId) {
+  const message = text(prompt, "prompt", CHAT_MAX_TEXT);
+  await refreshSettings();
+  const session = await ensureChat(modelId);
+  if (session.status === "closed") fail(session.error || "The AGY chat session is closed. Send again to start a new one.");
+  if (activeTurn(session)) fail("AGY is still answering the previous message.");
+  if (session.turns.length >= CHAT_MAX_TURNS * 2) fail("This chat reached its turn limit. Start a new chat.");
+  const now = Date.now();
+  session.turns.push({ id: `t${session.turns.length + 1}`, role: "user", text: message, status: "succeeded", startedAt: now, finishedAt: now, tools: [], error: "" });
+  session.turns.push({ id: `t${session.turns.length + 1}`, role: "assistant", text: "", status: "streaming", startedAt: now, finishedAt: null, tools: [], error: "" });
+  session.status = "working";
+  session.error = "";
+  chatTouch(session);
+  clearTimeout(session.turnTimer);
+  session.turnTimer = setTimeout(() => {
+    if (session.status === "closed") return;
+    endChatTurn(session, { status: "timed_out", error: "AGY did not finish this turn in time." });
+    closeChat("timeout");
+  }, CHAT_TURN_MS);
+  session.turnTimer.unref?.();
+  try {
+    session.child.stdin.write(`${JSON.stringify({ event: "user", message: { content: message } })}\n`);
+  } catch (error) {
+    endChatTurn(session, { status: "failed", error: safeError(error) });
+    session.status = "closed";
+    chatTouch(session);
+    fail(safeError(error));
+  }
+  return chatSummary();
+}
+
 function jobSummary(job) {
   const { jobId, action, status, startedAt, finishedAt, model, exitCode, outputRevision } = job;
   return { jobId, action, status, startedAt, finishedAt, model, exitCode, outputRevision };
@@ -423,7 +666,38 @@ function snapshotOf(job) {
 }
 
 async function onPanelInvoke(channel, payload) {
-  if (channel === "agy.jobs") return { jobs: [currentJob, ...recentJobs].filter(Boolean).map(jobSummary) };
+  if (channel === "agy.jobs") return { jobs: [currentJob, ...recentJobs].filter(Boolean).map(jobSummary), chat: chatSummary(), settings: publicSettings() };
+  if (channel === "agy.chat.state") return { ok: true, ...chatSummary(), settings: publicSettings() };
+  if (channel === "agy.chat.send") {
+    try {
+      return { ok: true, ...(await sendChat(payload?.prompt, optionalText(payload?.model, "model", 160))) };
+    } catch (error) {
+      return { ...chatSummary(), ok: false, error: safeError(error) };
+    }
+  }
+  if (channel === "agy.chat.reset") {
+    closeChat("reset");
+    chat = null;
+    return { ok: true, ...chatSummary() };
+  }
+  if (channel === "agy.chat.stop") {
+    const session = chat;
+    if (session && activeTurn(session)) {
+      endChatTurn(session, { status: "stopped", error: "Turn cancelled." });
+      closeChat("cancelled");
+    }
+    return { ok: true, ...chatSummary() };
+  }
+  if (channel === "agy.models") {
+    await refreshSettings();
+    try {
+      const job = await launchJob({ action: "models" });
+      const result = await job.promise;
+      return { ok: result.status === "succeeded", models, modelsLive, error: result.error || "" };
+    } catch (error) {
+      return { ok: false, models, modelsLive, error: safeError(error) };
+    }
+  }
   if (channel !== "agy.status" && channel !== "agy.stop") fail("Unknown AGY panel action");
   const jobId = text(payload?.jobId, "jobId", 100);
   const job = findJob(jobId);
@@ -440,7 +714,15 @@ function finishJob(job, status, extra = {}) {
   clearTimeout(job.killTimer);
   job.child = null;
   Object.assign(job, { status, finishedAt: Date.now(), ...extra });
-  if (job.action === "models" && job.status === "succeeded") models = parseModels(job.stdout);
+  if (job.action === "models" && job.status === "succeeded") {
+    const live = parseModels(job.stdout);
+    if (live.length) {
+      const known = new Map(MODEL_CATALOG.map(model => [model.key, model]));
+      models = live.map(model => ({ ...(known.get(model.key) ?? { family: model.key.startsWith("claude") ? "claude" : "gemini", tier: "balanced" }), ...model, live: true }));
+      modelsLive = true;
+      for (const model of models) MODEL_IDS.add(model.key);
+    }
+  }
   if (job.action === "agents" && job.status === "succeeded") job.parsedAgents = parseAgents(job.stdout);
   if (currentJob === job) {
     currentJob = null;
@@ -721,12 +1003,14 @@ async function onLoad() {
     schema: TOOL_SCHEMA,
     execute: executeTool,
   });
-  await pi.commands.register({ id: PANEL_COMMAND, title: "AGY: Task Monitor", run: () => pi.ui.revealView({ viewId: "agy-cli-monitor" }) });
+  await pi.commands.register({ id: PANEL_COMMAND, title: "AGY: Antigravity Chat & Tasks", run: () => pi.ui.revealView({ viewId: "agy-cli-monitor" }) });
 }
 
 async function onUnload() {
   disposed = true;
   if (currentJob) stopJob("aborted");
+  closeChat("unloaded");
+  chat = null;
   await pi.agent.unregisterTool("agy");
   await pi.commands.unregister(PANEL_COMMAND);
 }
@@ -737,6 +1021,9 @@ module.exports = {
   onPanelInvoke,
   internals: {
     ACTIONS,
+    MODEL_CATALOG,
+    chatSummary,
+    chatEvent,
     DEFAULT_SETTINGS,
     buildAgyArgs,
     buildAcpArgs,

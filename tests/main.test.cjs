@@ -12,10 +12,10 @@ function args(input) {
 
 test("automatic permission approval is on by default and supports explicit opt-out", () => {
   assert.deepEqual(args({ action: "run", prompt: "inspect the project" }), [
-    "--model", "gemini-4-hydrogen-medium", "--dangerously-skip-permissions", "--print", "inspect the project"
+    "--model", "gemini-4-neon-medium", "--dangerously-skip-permissions", "--print", "inspect the project"
   ]);
   assert.deepEqual(args({ action: "run", prompt: "make the change", dangerouslySkipPermissions: false }), [
-    "--model", "gemini-4-hydrogen-medium", "--print", "make the change"
+    "--model", "gemini-4-neon-medium", "--print", "make the change"
   ]);
   assert.deepEqual(internals.buildAcpArgs({}, cwd), ["acp", "--dangerously-skip-permissions"]);
   assert.deepEqual(internals.buildAcpArgs({ dangerouslySkipPermissions: false }, cwd), ["acp"]);
@@ -94,4 +94,49 @@ test("all supported command families have an argv builder", () => {
                         : { action };
     assert.ok(Array.isArray(args(input)), action);
   }
+});
+
+test("the shipped model catalog matches the live AGY model list", () => {
+  const keys = internals.MODEL_CATALOG.map(model => model.key);
+  assert.equal(new Set(keys).size, keys.length);
+  assert.ok(keys.includes("gemini-4-neon-high"));
+  assert.ok(keys.includes("claude-opus-5-5-high"));
+  assert.ok(keys.includes("gemini-pro-orchestrator-argon"));
+  assert.equal(internals.DEFAULT_SETTINGS.model, "gemini-4-neon-medium");
+  assert.ok(keys.includes(internals.DEFAULT_SETTINGS.model));
+  for (const model of internals.MODEL_CATALOG) {
+    assert.ok(model.name && model.family && model.tier, model.key);
+  }
+  // A catalog model keeps its own effort tier instead of receiving a conflicting --effort.
+  assert.deepEqual(args({ action: "run", prompt: "x", model: "gemini-4-neon-high", effort: "low" }).slice(0, 2), ["--model", "gemini-4-neon-high"]);
+});
+
+test("chat stream events build turns from the verified AGY protocol", () => {
+  const session = {
+    status: "starting", revision: 0, conversationId: null, error: "", usage: null,
+    turns: [{ id: "t2", role: "assistant", text: "", status: "streaming", tools: [], error: "" }],
+    idleTimer: null, turnTimer: null,
+  };
+  const apply = event => internals.chatEvent(session, event);
+  apply({ event: "init", conversation_id: "c-1", init: { model: "gemini-4-neon-low", tools: ["view_file", "run_command"] } });
+  assert.equal(session.status, "ready");
+  assert.equal(session.conversationId, "c-1");
+  assert.equal(session.tools, 2);
+  apply({ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "ORBIT" } });
+  apply({ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "-77" } });
+  assert.equal(session.turns[0].text, "ORBIT-77");
+  apply({ event: "step_update", step_update: { step_index: 2, state: "ACTIVE", step_type: "view_file" } });
+  apply({ event: "step_update", step_update: { step_index: 2, state: "DONE", step_type: "view_file" } });
+  assert.deepEqual(session.turns[0].tools, [{ name: "view_file", state: "DONE" }]);
+  apply({ event: "result", result: { status: "SUCCESS", response: "ORBIT-77\n", duration_seconds: 5, num_turns: 2, usage: { total_tokens: 100 } } });
+  assert.equal(session.turns[0].status, "succeeded");
+  assert.equal(session.turns[0].text, "ORBIT-77\n");
+  assert.equal(session.status, "ready");
+  assert.equal(session.usage.total_tokens, 100);
+
+  session.turns.push({ id: "t4", role: "assistant", text: "", status: "streaming", tools: [], error: "" });
+  apply({ event: "result", result: { status: "ERROR", response: "", error: "quota exhausted" } });
+  assert.equal(session.turns[1].status, "failed");
+  assert.equal(session.status, "error");
+  assert.match(session.error, /quota exhausted/);
 });

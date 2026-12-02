@@ -2,47 +2,57 @@
   "schemaVersion": 1,
   "id": "local.agy-cli",
   "name": "AGY CLI",
-  "version": "0.3.0",
-  "description": "Run local AGY tasks in the background and inspect their results in a task monitor.",
+  "version": "0.4.0",
+  "description": "Chat with local AGY in the side panel, run background tasks, and inspect their results.",
   "author": "Local",
   "main": "main.js",
   "i18n": {
     "en": {
       "name": "AGY CLI",
-      "description": "Run the locally installed AGY CLI from PI-Desktop with a selectable model, one proxy setting, an Agent tool, and an operation skill.",
-      "safetyNotes": "Runs the local AGY executable only. It never starts an HTTP server or exposes your AGY account to other clients. AGY must be logged in locally first. Agent and ACP calls automatically approve AGY tool requests by default, including requests that can modify local files or configuration."
+      "description": "Talk to the locally installed AGY CLI directly in the Antigravity side panel, run background development tasks with a selectable model and one proxy setting, and inspect results in a live task monitor.",
+      "safetyNotes": "Runs the local AGY executable only. It never starts an HTTP server or exposes your AGY account to other clients. AGY must be logged in locally first. Side-panel chat and Agent/ACP calls automatically approve AGY tool requests by default, including requests that can modify local files or configuration."
     },
     "zh-CN": {
       "name": "AGY CLI",
-      "description": "在 PI-Desktop 中选择默认模型并通过代理设置受控调用本机 AGY CLI。",
-      "safetyNotes": "仅调用本机 AGY 可执行文件，不启动 HTTP 服务，也不向其他客户端暴露 AGY 账号。必须先在本机登录。Agent 和 ACP 调用默认自动批准 AGY 的工具请求，包括可能修改本地文件和配置的请求。"
+      "description": "在右侧 Antigravity 面板里直接与本机 AGY 对话，同时后台跑开发任务、按 ID 查状态与结果。可选默认模型，单一代理设置。",
+      "safetyNotes": "仅调用本机 AGY 可执行文件，不启动 HTTP 服务，也不向其他客户端暴露 AGY 账号。必须先在本机登录。侧栏对话与 Agent/ACP 调用默认自动批准 AGY 的工具请求，包括可能修改本地文件和配置的请求。"
     }
   },
-  "safetyNotes": "Runs the local AGY executable only. No HTTP server or shared account endpoint is created. AGY must be logged in locally first. Agent and ACP calls default to --dangerously-skip-permissions, which automatically approves AGY tool requests and can modify local files or configuration.",
+  "safetyNotes": "Runs the local AGY executable only. No HTTP server or shared account endpoint is created. AGY must be logged in locally first. Side-panel chat and Agent/ACP calls default to --dangerously-skip-permissions, which automatically approves AGY tool requests and can modify local files or configuration.",
   "engines": {
     "piDesktop": ">=0.22.0"
   },
   "permissions": ["agent.tool.register", "agent.prompt.inject", "ui.view"],
   "contributes": {
-    "commands": [{ "id": "agy-cli.tasks", "title": "AGY: Task Monitor", "keywords": ["AGY", "Antigravity", "任务", "监控"] }],
+    "commands": [{ "id": "agy-cli.tasks", "title": "AGY: Antigravity Chat & Tasks", "keywords": ["AGY", "Antigravity", "chat", "对话", "任务", "监控"] }],
     "views": [{ "id": "agy-cli-monitor", "title": "Antigravity", "icon": "terminal", "entry": "renderer/index.html", "order": 43 }],
     "settings": [
       {
         "key": "model",
         "title": "AGY default model",
         "type": "select",
-        "default": "gemini-4-hydrogen-medium",
+        "default": "gemini-4-neon-medium",
         "enum": [
+          { "value": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)" },
+          { "value": "gemini-4-neon-xhigh", "label": "Gemini 4 Neon (XHigh)" },
+          { "value": "gemini-4-neon-medium", "label": "Gemini 4 Neon (Medium)" },
+          { "value": "gemini-4-neon-low", "label": "Gemini 4 Neon (Low)" },
+          { "value": "gemini-4-carbon-high", "label": "Gemini 4 Carbon (High)" },
+          { "value": "gemini-4-carbon-medium", "label": "Gemini 4 Carbon (Medium)" },
+          { "value": "gemini-4-carbon-low", "label": "Gemini 4 Carbon (Low)" },
           { "value": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen (High)" },
           { "value": "gemini-4-hydrogen-xhigh", "label": "Gemini 4 Hydrogen (XHigh)" },
           { "value": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen (Medium)" },
           { "value": "gemini-4-hydrogen-low", "label": "Gemini 4 Hydrogen (Low)" },
-          { "value": "gemini-3.8-flash-high", "label": "Gemini 3.8 Flash (High)" },
-          { "value": "gemini-3.8-flash-medium", "label": "Gemini 3.8 Flash (Medium)" },
-          { "value": "gemini-3.8-flash-low", "label": "Gemini 3.8 Flash (Low)" },
-          { "value": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6 (Thinking)" },
-          { "value": "claude-opus-4-6-thinking", "label": "Claude Opus 4.6 (Thinking)" },
-          { "value": "gpt-oss-120b-medium", "label": "GPT-OSS 120B (Medium)" }
+          { "value": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)" },
+          { "value": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)" },
+          { "value": "gemini-pro-orchestrator-argon", "label": "Orchestrator (Argon)" },
+          { "value": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)" },
+          { "value": "claude-opus-5-5-medium", "label": "Claude Opus 5.5 (Medium)" },
+          { "value": "claude-opus-5-5-low", "label": "Claude Opus 5.5 (Low)" },
+          { "value": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)" },
+          { "value": "claude-sonnet-5-5-medium", "label": "Claude Sonnet 5.5 (Medium)" },
+          { "value": "claude-sonnet-5-5-low", "label": "Claude Sonnet 5.5 (Low)" }
         ]
       },
       {
@@ -62,7 +72,7 @@
     "skills": [
       {
         "name": "agy-operations",
-        "description": "Run local AGY development tasks and check, report, or stop background jobs by ID.",
+        "description": "Chat with local AGY in the side panel, run background development tasks, and check, report, or stop jobs by ID.",
         "path": "skills/agy-operations.md"
       }
     ]

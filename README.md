@@ -1,6 +1,6 @@
 # AGY CLI for PI-Desktop
 
-`local.agy-cli` runs the local AGY executable from PI-Desktop. It provides an Agent tool, a task monitor, model and proxy settings, and an operation skill.
+`local.agy-cli` runs the local AGY executable from PI-Desktop. It provides a side-panel chat with AGY, an Agent tool, a background task monitor, model and proxy settings, and an operation skill.
 
 ## Before use
 
@@ -19,13 +19,24 @@ Agent and ACP tasks pass `--dangerously-skip-permissions` by default so AGY does
 
 The `agy` Agent tool uses a validated action allowlist instead of a shell command string. It covers local prompts and sessions, model and agent listing, help/changelog/update/install, MCP and plugin management, ACP, microphone serving, and remote-control commands. Arguments are passed as separate `spawn` argv entries with `shell: false`.
 
-`run` returns a `jobId` immediately. In the submitting session, use `{ "action": "status", "jobId": "…" }` to check that task, or `{ "action": "status" }` to check the latest one. Use `{ "action": "stop", "jobId": "…" }` to request cancellation. Open **AGY: Task Monitor** from the command palette to reveal the **Antigravity** tab in the right work pane.
+`run` returns a `jobId` immediately. In the submitting session, use `{ "action": "status", "jobId": "…" }` to check that task, or `{ "action": "status" }` to check the latest one. Use `{ "action": "stop", "jobId": "…" }` to request cancellation. Open **AGY: Antigravity Chat & Tasks** from the command palette to reveal the **Antigravity** tab in the right work pane.
 
-`run` defaults to a one-hour execution budget. Other commands remain synchronous and subject to the host's tool timeout. Only one AGY process is launched at a time by the plugin. Output is bounded, and the last 20 completed tasks are kept in memory. Closing the panel does not stop the job; reloading or unloading the plugin clears the monitor and does not resume tasks. A permission-denied or empty-output run is not a success, even if AGY exits with code 0.
+`run` defaults to a one-hour execution budget. Other commands remain synchronous and subject to the host's tool timeout. Only one background job runs at a time. Output is bounded, and the last 20 completed tasks are kept in memory. Closing the panel does not stop the job; reloading or unloading the plugin clears the monitor and does not resume tasks. A permission-denied or empty-output run is not a success, even if AGY exits with code 0.
+
+## Side-panel chat
+
+The **Chat** tab talks to a persistent local AGY session over `--input-format stream-json --output-format stream-json`. Each message is one turn in the same conversation, so follow-up questions keep context. Replies stream in as AGY emits `step_update` deltas, and the panel shows the tools AGY used, elapsed time, and token usage reported by AGY.
+
+- The model picker lists the account's models. The shipped catalog is a snapshot of `agy models`; the refresh button pulls the live list and marks it as live. Selecting a model starts a fresh session with that model.
+- Chat and background jobs are separate AGY processes and can run at the same time. The chat session is idle-closed after 15 minutes, and a single turn is capped at 10 minutes.
+- Chat always passes `--dangerously-skip-permissions`, so AGY can act without pausing. Send only work you want it to perform in the current workspace.
+- **New chat** clears the transcript and ends the session. The stop button cancels the current turn. Nothing is persisted: reloading or unloading the plugin discards the transcript.
+
+The panel also offers compact density, Markdown or raw text, follow-newest, ambient motion, and a completion chime. All of them are local view preferences.
 
 ## Safety boundary
 
-- The monitor can inspect and stop tasks across sessions, but cannot submit commands. It previews stdout as Markdown with a raw-text option. HTML is escaped, links cannot open, and images do not load. Diagnostics remain plain text. The plugin provides no HTTP API or reverse proxy.
+- The panel can chat with AGY, and inspect or stop tasks across sessions. It previews AGY output as Markdown with a raw-text option. HTML is escaped, links cannot open, and images do not load. Diagnostics remain plain text. The plugin provides no HTTP API or reverse proxy.
 - The plugin invokes only the local `agy` executable and does not expose the account to another client.
 - The executable path is auto-detected; commands are spawned without a shell.
 - Workspace paths passed through `addDir`, plugin targets, log paths, and ACP directories are confined to the current workspace.
@@ -40,6 +51,6 @@ node --test agy-cli/tests/*.test.cjs
 node --check agy-cli/main.js
 ```
 
-Use PI-Desktop `PluginCheck` and `PluginPack` with `directory: "agy-cli"`. Version `0.3.0` requires PI-Desktop `>=0.22.0` and replaces `ui.panel` with `ui.view`, which needs approval when updating.
+Use PI-Desktop `PluginCheck` and `PluginPack` with `directory: "agy-cli"`. Version `0.4.0` requires PI-Desktop `>=0.22.0`. Permissions are unchanged from `0.3.0` (`agent.tool.register`, `agent.prompt.inject`, `ui.view`).
 
 Markdown previews use the bundled browser build of `markdown-it` 15.0.3 (MIT); its license is in `renderer/markdown-it.LICENSE.txt`.
