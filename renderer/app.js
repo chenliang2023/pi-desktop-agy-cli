@@ -2,15 +2,7 @@
 
 const $ = id => document.getElementById(id);
 const bridge = window.pluginBridge;
-const markdown = window.markdownit?.({ html: false, breaks: true, linkify: false });
-if (markdown) {
-  // CLI output is untrusted: never navigate, never fetch remote resources.
-  markdown.renderer.rules.link_open = () => '<span class="md-link">';
-  markdown.renderer.rules.link_close = () => "</span>";
-  markdown.renderer.rules.image = (tokens, index, options, env, self) =>
-    markdown.utils.escapeHtml(self.renderInlineAsText(tokens[index].children, options, env));
-  for (const rule of ["th_open", "td_open"]) markdown.renderer.rules[rule] = (tokens, index) => `<${tokens[index].tag}>`;
-}
+const markdown = window.agyMarkdown;
 
 const copy = {
   zh: {

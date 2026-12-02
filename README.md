@@ -64,4 +64,4 @@ node --check agy-cli/main.js
 
 Use PI-Desktop `PluginCheck` and `PluginPack` with `directory: "agy-cli"`. Version `0.5.0` requires PI-Desktop `>=0.22.0`. Permissions are unchanged from `0.3.0` (`agent.tool.register`, `agent.prompt.inject`, `ui.view`).
 
-Markdown previews use the bundled browser build of `markdown-it` 15.0.3 (MIT); its license is in `renderer/markdown-it.LICENSE.txt`.
+Markdown previews use `renderer/markdown.js`, a small renderer shipped with the panel. It escapes HTML before emitting its own tags, drops link targets and images, and needs no third-party package.
