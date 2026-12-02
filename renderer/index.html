@@ -152,13 +152,26 @@
             <div><dt data-label="elapsed">耗时</dt><dd id="elapsed">—</dd></div>
             <div><dt data-label="exit">退出码</dt><dd id="exit">—</dd></div>
           </dl>
+          <div id="stats" class="stats">
+            <span class="stat"><b id="stat-tools">0</b><span data-label="tools">工具调用</span></span>
+            <span class="stat"><b id="stat-events">0</b><span data-label="events">事件</span></span>
+            <span class="stat" id="stat-errors-wrap" hidden><b id="stat-errors">0</b><span data-label="errors">错误</span></span>
+            <span class="stat" id="stat-tokens-wrap" hidden><b id="stat-tokens">0</b><span data-label="tokens">tokens</span></span>
+            <span class="stat grow" id="stat-live" hidden><i class="live-dot"></i><span data-label="streaming">流式接收中</span></span>
+          </div>
           <p id="error" hidden></p>
           <section class="output" aria-labelledby="output-title">
             <header class="output-head">
               <h3 id="output-title" data-label="output">任务输出</h3>
-              <div class="modes"><button id="preview" type="button" aria-pressed="true" aria-controls="stdout">MD</button><button id="raw" type="button" aria-pressed="false" aria-controls="stdout" data-label="raw">原文</button></div>
+              <div class="modes">
+                <button id="view-events" type="button" aria-pressed="true" aria-controls="timeline" data-label="timeline">事件流</button>
+                <button id="preview" type="button" aria-pressed="false" aria-controls="stdout">MD</button>
+                <button id="raw" type="button" aria-pressed="false" aria-controls="stdout" data-label="raw">原文</button>
+              </div>
             </header>
-            <div id="stdout" class="markdown" tabindex="0" role="region" aria-labelledby="output-title"></div>
+            <ol id="timeline" class="timeline" tabindex="0" role="log" aria-live="polite" aria-relevant="additions text" aria-labelledby="output-title"></ol>
+            <div id="stdout" class="markdown" tabindex="0" role="region" aria-labelledby="output-title" hidden></div>
+            <p id="dropped" class="dropped" hidden></p>
           </section>
           <details id="diagnostics" hidden><summary data-label="diagnostics">诊断输出 · stderr</summary><pre id="stderr" tabindex="0"></pre></details>
         </div>

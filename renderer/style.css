@@ -207,8 +207,11 @@ button, input, textarea { font: inherit; color: inherit; }
 .notice::before { content: "!"; flex: none; display: grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; background: var(--red); color: #fff; font-size: 10px; font-weight: 800; }
 
 /* ---------- views ---------- */
-.view { display: flex; flex-direction: column; gap: 9px; flex: 1; min-height: 0; animation: rise .3s ease both; }
-@keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.view { display: flex; flex-direction: column; gap: 9px; flex: 1; min-height: 0; }
+/* Entrance animations move, never fade from 0: a pane the host has not painted yet would
+   otherwise stay invisible until animation frames start. */
+@keyframes rise { from { transform: translateY(6px); } to { transform: none; } }
+.view, .turn, .event { animation: rise .3s ease both; }
 
 /* ---------- console row ---------- */
 .console { display: flex; align-items: stretch; gap: 7px; flex: none; }
@@ -234,9 +237,10 @@ button, input, textarea { font: inherit; color: inherit; }
   position: absolute; z-index: 30; top: calc(100% + 6px); left: 0; right: 0;
   border-radius: var(--r); border: 1px solid var(--line); background: var(--overlay);
   box-shadow: 0 24px 54px -22px #000, 0 0 0 1px color-mix(in srgb, var(--blue) 14%, transparent);
-  overflow: hidden; animation: pop .17s ease both;
+  overflow: hidden;
 }
-@keyframes pop { from { opacity: 0; transform: translateY(-6px) scale(.985); } to { opacity: 1; transform: none; } }
+@keyframes pop { from { transform: translateY(-6px) scale(.985); } to { transform: none; } }
+.menu { animation: pop .17s ease both; }
 .picker-search { display: flex; align-items: center; gap: 7px; padding: 8px 9px; border-bottom: 1px solid var(--line-soft); }
 .picker-search svg { width: 14px; height: 14px; color: var(--faint); flex: none; }
 .picker-search input { flex: 1; min-width: 0; border: 0; background: transparent; outline: none; font-size: 12px; }
@@ -299,7 +303,7 @@ button, input, textarea { font: inherit; color: inherit; }
 }
 .seed:hover { color: var(--ink); border-style: solid; border-color: var(--blue); background: var(--wash); transform: translateY(-1px); }
 
-.turn { display: flex; flex-direction: column; gap: 5px; animation: rise .26s ease both; }
+.turn { display: flex; flex-direction: column; gap: 5px; }
 .turn-head { display: flex; align-items: center; gap: 7px; font-size: 10px; color: var(--faint); }
 .turn-head .who { display: inline-flex; align-items: center; gap: 5px; font-weight: 700; letter-spacing: .5px; text-transform: uppercase; }
 .avatar { width: 17px; height: 17px; border-radius: 6px; display: grid; place-items: center; font-size: 9px; font-weight: 800; color: #fff; flex: none; }
@@ -456,6 +460,66 @@ details { flex: none; }
 summary { cursor: pointer; color: var(--faint); font-size: 10.5px; }
 summary:hover { color: var(--muted); }
 #stderr { margin: 6px 0 0; padding: 9px; max-height: 20vh; overflow: auto; background: var(--code); border: 1px solid var(--line-soft); border-radius: 9px; color: var(--muted); }
+
+/* ---------- live event timeline ---------- */
+.stats { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: none; }
+.stat {
+  display: inline-flex; align-items: baseline; gap: 5px; padding: 3px 9px; border-radius: 8px;
+  background: color-mix(in srgb, var(--surface) 70%, transparent); border: 1px solid var(--line-soft);
+  font-size: 9.5px; color: var(--faint); letter-spacing: .3px;
+}
+.stat b { font-family: var(--mono); font-size: 11.5px; font-weight: 650; color: var(--ink); }
+.stat[data-bad="true"] { border-color: color-mix(in srgb, var(--red) 45%, var(--line)); background: color-mix(in srgb, var(--red) 12%, transparent); }
+.stat[data-bad="true"] b { color: var(--bad); }
+.stat.grow { margin-inline-start: auto; border-color: color-mix(in srgb, var(--cyan) 40%, var(--line)); color: var(--cyan); align-items: center; }
+.live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 0 3px color-mix(in srgb, var(--cyan) 22%, transparent); animation: pulse 1.4s ease-in-out infinite; }
+
+.timeline { flex: 1; min-height: 0; margin: 0; padding: 10px 11px; overflow: auto; list-style: none; display: flex; flex-direction: column; gap: 2px; }
+.timeline:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+.timeline-empty { padding: 16px 4px; color: var(--faint); font-size: 11.5px; line-height: 1.6; }
+.event { position: relative; display: grid; grid-template-columns: 22px minmax(0,1fr); gap: 9px; padding-bottom: 9px; }
+/* Connector rail: the line stops at the last entry so the timeline has a real end. */
+.event::before { content: ""; position: absolute; left: 10px; top: 22px; bottom: -2px; width: 1px; background: linear-gradient(180deg, var(--line), color-mix(in srgb, var(--line) 30%, transparent)); }
+.event:last-child::before { display: none; }
+.event-rail {
+  position: relative; z-index: 1; display: grid; place-items: center; width: 21px; height: 21px; flex: none;
+  border-radius: 7px; border: 1px solid var(--line); background: var(--surface); color: var(--muted);
+}
+.event-rail svg { width: 12px; height: 12px; }
+.event[data-kind="tool"] .event-rail { color: var(--cyan); border-color: color-mix(in srgb, var(--cyan) 45%, var(--line)); background: color-mix(in srgb, var(--cyan) 12%, var(--surface)); }
+.event[data-kind="message"] .event-rail { color: var(--blue); border-color: color-mix(in srgb, var(--blue) 45%, var(--line)); }
+.event[data-kind="result"] .event-rail { color: var(--green); border-color: color-mix(in srgb, var(--green) 45%, var(--line)); background: color-mix(in srgb, var(--green) 12%, var(--surface)); }
+.event[data-kind="error"] .event-rail, .event[data-kind="stderr"] .event-rail { color: var(--red); border-color: color-mix(in srgb, var(--red) 50%, var(--line)); background: color-mix(in srgb, var(--red) 14%, var(--surface)); }
+.event[data-kind="notice"] .event-rail { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 45%, var(--line)); }
+.event[data-state="ACTIVE"] .event-rail { animation: pulse 1.6s ease-in-out infinite; }
+
+.event-body { min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.event-head { display: flex; align-items: center; gap: 6px; min-height: 21px; flex-wrap: wrap; }
+.event-head b { font-family: var(--mono); font-size: 11.5px; font-weight: 640; overflow-wrap: anywhere; }
+.event-head .grow { flex: 1; }
+.event-kind { font-size: 8.5px; font-weight: 700; letter-spacing: .5px; text-transform: uppercase; padding: 1px 5px; border-radius: 5px; color: var(--cyan); background: color-mix(in srgb, var(--cyan) 14%, transparent); }
+.event-time { font-family: var(--mono); font-size: 10px; color: var(--muted); flex: none; }
+.event-state { font-size: 9px; font-weight: 700; letter-spacing: .4px; padding: 1px 6px; border-radius: 5px; background: var(--code); color: var(--faint); flex: none; }
+.event-state[data-state="ACTIVE"] { color: var(--amber); background: color-mix(in srgb, var(--amber) 14%, transparent); }
+.event-state[data-state="DONE"] { color: var(--good); background: color-mix(in srgb, var(--green) 12%, transparent); }
+.event-state[data-state="ERROR"] { color: var(--bad); background: color-mix(in srgb, var(--red) 14%, transparent); }
+.event-meta { font-family: var(--mono); font-size: 10px; color: var(--faint); overflow-wrap: anywhere; }
+.event-error { font-size: 11px; color: var(--bad); overflow-wrap: anywhere; }
+
+.event-text, .event-args, .event-out { min-width: 0; border-radius: 9px; border: 1px solid var(--line-soft); background: var(--code); overflow: hidden; }
+.event-args { border-color: color-mix(in srgb, var(--blue) 26%, var(--line)); }
+.event-out { border-color: color-mix(in srgb, var(--green) 22%, var(--line)); }
+.block-title { display: block; padding: 3px 8px; font-size: 8.5px; font-weight: 700; letter-spacing: .5px; text-transform: uppercase; color: var(--faint); border-bottom: 1px solid var(--line-soft); }
+.event-text pre, .event-args pre, .event-out pre {
+  margin: 0; padding: 6px 8px; max-height: 168px; overflow: auto;
+  white-space: pre-wrap; overflow-wrap: anywhere; font: 10.5px/1.55 var(--mono); color: var(--muted);
+}
+.event-text pre { color: var(--ink); }
+.dropped { flex: none; padding: 5px 11px; border-top: 1px solid var(--line-soft); font-size: 9.5px; color: var(--faint); }
+:root[data-motion="off"] .live-dot, :root[data-motion="off"] .event[data-state="ACTIVE"] .event-rail { animation: none; }
+:root[data-motion="off"] .view, :root[data-motion="off"] .turn, :root[data-motion="off"] .event, :root[data-motion="off"] .menu { animation: none; }
+:root[data-density="compact"] .event { padding-bottom: 6px; gap: 7px; }
+:root[data-density="compact"] .event-text pre, :root[data-density="compact"] .event-args pre, :root[data-density="compact"] .event-out pre { max-height: 108px; }
 
 :root[data-density="compact"] .stream { gap: 6px; }
 :root[data-density="compact"] .bubble { padding: 7px 10px; }

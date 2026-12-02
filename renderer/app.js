@@ -17,6 +17,9 @@ const copy = {
     chat: "对话", tasks: "任务", new: "新会话", recent: "最近任务", empty: "暂无 AGY 任务",
     noJobs: "还没有后台任务。用 Agent 工具提交 run，任务会出现在这里。",
     stop: "停止", model: "模型", elapsed: "耗时", exit: "退出码", output: "任务输出", raw: "原文",
+    timeline: "事件流", tools: "工具调用", events: "事件", errors: "错误", args: "参数", result: "结果",
+    session: "会话已建立", exitEvent: "进程结束", noticeEvent: "控制", dropped: "已省略 {n} 条较早事件",
+    noEvents: "还没有事件。任务启动后，工具调用、耗时和错误会实时出现在这里。",
     diagnostics: "诊断输出 · stderr", refresh: "刷新", hint: "Enter 发送 · Shift+Enter 换行",
     welcomeTitle: "直接与本机 AGY 对话", welcomeBody: "消息走本机 AGY 会话，支持多轮上下文。工具请求默认自动批准，请确认任务范围。",
     ask: "问 AGY 点什么…  Enter 发送", filter: "筛选模型…", you: "我", agy: "AGY", copy: "复制", copied: "已复制",
@@ -34,6 +37,9 @@ const copy = {
     chat: "Chat", tasks: "Tasks", new: "New", recent: "Recent tasks", empty: "No AGY tasks yet",
     noJobs: "No background tasks yet. Submit a run through the Agent tool and it will appear here.",
     stop: "Stop", model: "Model", elapsed: "Elapsed", exit: "Exit code", output: "Task output", raw: "Raw",
+    timeline: "Events", tools: "tool calls", events: "events", errors: "errors", args: "Arguments", result: "Output",
+    session: "Session started", exitEvent: "Process exit", noticeEvent: "Control", dropped: "{n} earlier events omitted",
+    noEvents: "No events yet. Tool calls, timings and errors appear here as the task runs.",
     diagnostics: "Diagnostics · stderr", refresh: "Refresh", hint: "Enter to send · Shift+Enter for a new line",
     welcomeTitle: "Talk to your local AGY", welcomeBody: "Messages run in a local AGY session with multi-turn context. Tool requests are auto-approved by default — confirm the scope of your task.",
     ask: "Ask AGY anything…  Enter to send", filter: "Filter models…", you: "You", agy: "AGY", copy: "Copy", copied: "Copied",
@@ -56,7 +62,9 @@ let selectedModel = "";
 let jobs = [], selectedId, detail, listKey, renderedOutput;
 let timer, pending = false, sending = false, modelsBusy = false;
 let soundOn = true, motionOn = true, compact = false, followOn = true, mdOn = Boolean(markdown);
-let rawOutput = false;
+let outputView = "events";
+// Timeline entries accumulate per job so an incremental poll never loses earlier steps.
+let timeline = { jobId: null, entries: new Map(), order: [], seq: 0, stamps: new Map(), dropped: 0 };
 let pickerOpen = false, pickerQuery = "", lastTurnCount = 0, announcedDone = false;
 let streamSignature = "";
 
@@ -215,7 +223,7 @@ function turnNode(turn) {
   const avatar = document.createElement("span");
   avatar.className = "avatar";
   avatar.textContent = turn.role === "user" ? (locale === "en" ? "Y" : "我") : "A";
-  who.append(avatar, document.createTextNode(turn.role === "user" ? labels.you : labels.agy));
+  who.append(avatar, document.createTextNode(locale === "en" ? (turn.role === "user" ? labels.you : labels.agy) : ""));
   const time = document.createElement("time");
   time.textContent = new Date(turn.startedAt).toLocaleTimeString(locale === "en" ? "en-GB" : "zh-CN", { hour12: false });
   const grow = document.createElement("span");
@@ -396,8 +404,10 @@ function renderJobs() {
         if (selectedId === job.jobId) return;
         selectedId = job.jobId;
         detail = undefined;
+        renderedOutput = undefined;
         $("diagnostics").open = false;
         $("stdout").scrollTop = 0;
+        $("timeline").scrollTop = 0;
         render();
         void refresh();
       });
@@ -424,16 +434,205 @@ function renderJobs() {
   put("exit", job.exitCode ?? "—");
   $("error").hidden = !detail?.error;
   put("error", detail?.error ?? "");
+  renderStats(job);
+  renderTimeline(job);
   renderOutput(job);
   $("diagnostics").hidden = !detail?.stderr;
   put("stderr", detail?.stderr ?? "");
 }
 
+function renderStats(job) {
+  const summary = detail?.jobId === job.jobId ? detail : job;
+  put("stat-tools", summary.toolCount ?? 0);
+  put("stat-events", summary.eventCount ?? 0);
+  const errors = summary.errorCount ?? 0;
+  $("stat-errors-wrap").hidden = !errors;
+  $("stat-errors-wrap").dataset.bad = String(errors > 0);
+  put("stat-errors", errors);
+  const tokens = summary.usage?.total_tokens;
+  $("stat-tokens-wrap").hidden = !tokens;
+  put("stat-tokens", tokens ? tokens.toLocaleString() : 0);
+  $("stat-live").hidden = !activeJob(job) || !summary.streaming;
+}
+
+/* ---------------- event timeline ---------------- */
+const EVENT_ICON = {
+  tool: "M4 7h16M4 12h10M4 17h7",
+  message: "M20 15a3 3 0 0 1-3 3H8l-4 3V6a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3z",
+  error: "M12 8v5m0 3.5v.5M10.3 3.9 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0z",
+  stderr: "M12 8v5m0 3.5v.5M10.3 3.9 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0z",
+  init: "M12 3v3m0 12v3M3 12h3m12 0h3",
+  result: "m5 13 4 4L19 7",
+  exit: "M9 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h3m5-16 5 8-5 8",
+  notice: "M12 8v4l3 2",
+  user_input: "M4 12h13m0 0-5-5m5 5-5 5",
+  system_message: "M12 16v-4m0-4h.01M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z",
+};
+
+function eventTitle(entry) {
+  if (entry.kind === "init") return labels.session;
+  if (entry.kind === "exit") return labels.exitEvent;
+  if (entry.kind === "notice") return label(entry.title);
+  if (entry.kind === "message") return labels.agy;
+  return entry.title;
+}
+
+function duration(entry, job) {
+  if (typeof entry.durationSeconds === "number") return `${entry.durationSeconds.toFixed(entry.durationSeconds < 10 ? 2 : 1)}s`;
+  if (entry.finishedAt) return `${((entry.finishedAt - entry.startedAt) / 1000).toFixed(1)}s`;
+  if (entry.state === "ACTIVE" && activeJob(job)) return `${Math.max(0, (Date.now() - entry.startedAt) / 1000).toFixed(0)}s`;
+  return "";
+}
+
+function block(className, title, body) {
+  const wrap = document.createElement("div");
+  wrap.className = className;
+  const head = document.createElement("span");
+  head.className = "block-title";
+  head.textContent = title;
+  const pre = document.createElement("pre");
+  pre.textContent = body;
+  wrap.append(head, pre);
+  return wrap;
+}
+
+function eventNode(entry, job) {
+  const li = document.createElement("li");
+  li.className = "event";
+  li.dataset.kind = entry.kind;
+  li.dataset.state = entry.state ?? "";
+  li.dataset.key = entry.key;
+
+  const rail = document.createElement("span");
+  rail.className = "event-rail";
+  const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  icon.setAttribute("viewBox", "0 0 24 24");
+  icon.setAttribute("fill", "none");
+  icon.setAttribute("stroke", "currentColor");
+  icon.setAttribute("stroke-width", "2");
+  icon.setAttribute("stroke-linecap", "round");
+  icon.setAttribute("stroke-linejoin", "round");
+  icon.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", EVENT_ICON[entry.kind] ?? EVENT_ICON.notice);
+  icon.append(path);
+  rail.append(icon);
+
+  const body = document.createElement("div");
+  body.className = "event-body";
+  const head = document.createElement("div");
+  head.className = "event-head";
+  const name = document.createElement("b");
+  name.textContent = eventTitle(entry);
+  head.append(name);
+  if (entry.kind === "tool") {
+    const kind = document.createElement("span");
+    kind.className = "event-kind";
+    kind.textContent = "tool";
+    head.append(kind);
+  }
+  const grow = document.createElement("span");
+  grow.className = "grow";
+  head.append(grow);
+  const took = duration(entry, job);
+  if (took) {
+    const time = document.createElement("span");
+    time.className = "event-time";
+    time.textContent = took;
+    head.append(time);
+  }
+  const state = document.createElement("span");
+  state.className = "event-state";
+  state.dataset.state = entry.state ?? "";
+  state.textContent = entry.state === "ACTIVE" ? labels.running : (entry.state || "");
+  if (state.textContent) head.append(state);
+  body.append(head);
+
+  if (entry.kind === "init") {
+    const meta = document.createElement("p");
+    meta.className = "event-meta";
+    meta.textContent = [entry.model, entry.toolCount ? `${entry.toolCount} tools` : "", entry.permissionMode].filter(Boolean).join(" · ");
+    body.append(meta);
+  }
+  if (entry.text) body.append(block("event-text", labels.agy, entry.text));
+  if (entry.args) body.append(block("event-args", labels.args, entry.args));
+  if (entry.output) body.append(block("event-out", labels.result, entry.output));
+  if (entry.error) {
+    const error = document.createElement("p");
+    error.className = "event-error";
+    error.textContent = entry.error;
+    body.append(error);
+  }
+  if (entry.kind === "exit") {
+    const meta = document.createElement("p");
+    meta.className = "event-meta";
+    meta.textContent = [`${labels.exit} ${entry.exitCode ?? "—"}`, entry.signal, label(entry.state)].filter(Boolean).join(" · ");
+    body.append(meta);
+  }
+  if (entry.usage?.total_tokens) {
+    const meta = document.createElement("p");
+    meta.className = "event-meta";
+    meta.textContent = `${entry.usage.total_tokens.toLocaleString()} ${labels.tokens}`;
+    body.append(meta);
+  }
+  li.append(rail, body);
+  return li;
+}
+
+function absorbEvents(job) {
+  if (timeline.jobId !== job.jobId) {
+    timeline = { jobId: job.jobId, entries: new Map(), order: [], seq: 0, stamps: new Map(), dropped: 0 };
+    $("timeline").replaceChildren();
+  }
+  for (const entry of detail?.events ?? []) {
+    const key = entry.key ?? `seq:${entry.seq}`;
+    if (!timeline.entries.has(key)) timeline.order.push(key);
+    timeline.entries.set(key, entry);
+    timeline.seq = Math.max(timeline.seq, entry.seq ?? 0);
+  }
+  timeline.dropped = detail?.droppedEvents ?? timeline.dropped;
+}
+
+function renderTimeline(job) {
+  const list = $("timeline");
+  const showEvents = outputView === "events";
+  list.hidden = !showEvents;
+  $("stdout").hidden = showEvents;
+  if (!showEvents) return;
+  absorbEvents(job);
+  const nearBottom = list.scrollHeight - list.clientHeight - list.scrollTop < 40;
+  const top = list.scrollTop;
+  const nodes = new Map([...list.children].map(node => [node.dataset.key, node]));
+  for (const key of timeline.order) {
+    const entry = timeline.entries.get(key);
+    const stamp = `${locale}|${entry.seq}|${entry.state}|${entry.text?.length ?? 0}|${entry.output?.length ?? 0}|${entry.error ?? ""}|${entry.durationSeconds ?? ""}|${entry.state === "ACTIVE" && activeJob(job) ? Math.floor(Date.now() / 1000) : ""}`;
+    const current = nodes.get(key);
+    if (current?.dataset.stamp === stamp) continue;
+    const node = eventNode(entry, job);
+    node.dataset.stamp = stamp;
+    if (current) current.replaceWith(node);
+    else list.append(node);
+  }
+  const empty = list.querySelector(".timeline-empty");
+  if (!timeline.order.length) {
+    if (!empty) {
+      const li = document.createElement("li");
+      li.className = "timeline-empty";
+      li.textContent = activeJob(job) ? labels.waiting : labels.noEvents;
+      list.append(li);
+    }
+  } else empty?.remove();
+  $("dropped").hidden = !timeline.dropped;
+  put("dropped", labels.dropped.replace("{n}", String(timeline.dropped)));
+  list.scrollTop = followOn && nearBottom ? list.scrollHeight : top;
+}
+
 function renderOutput(job) {
   const stdout = $("stdout");
+  if (outputView === "events") return;
   const content = detail?.stdout || "";
   const text = content || (activeJob(job) || !detail ? labels.waiting : labels.noOutput);
-  const mode = rawOutput || !markdown ? "raw" : "markdown";
+  const mode = outputView === "raw" || !markdown ? "raw" : "markdown";
   const previous = renderedOutput;
   if (previous?.jobId === job.jobId && previous.mode === mode && previous.text === text && previous.content === content) return;
   const keepPosition = previous?.jobId === job.jobId && previous.mode === mode && previous.content;
@@ -496,8 +695,10 @@ async function refresh() {
     }
     const job = jobs.find(item => item.jobId === selectedId);
     if (job && (!detail || detail.jobId !== job.jobId || detail.outputRevision !== job.outputRevision || detail.status !== job.status)) {
-      const status = await bridge.invoke("agy.status", { jobId: job.jobId });
-      if (job.jobId === selectedId && status.ok) detail = status;
+      // Ask only for events newer than the ones already rendered.
+      const since = detail?.jobId === job.jobId ? timeline.seq : 0;
+      const status = await bridge.invoke("agy.status", { jobId: job.jobId, since });
+      if (job.jobId === selectedId && status.ok) detail = { ...status, events: [...(since ? detail?.events ?? [] : []), ...(status.events ?? [])] };
     }
     notice("");
   } catch (error) {
@@ -658,12 +859,16 @@ $("stream").addEventListener("scroll", () => {
   }
 });
 
-for (const id of ["preview", "raw"]) $(id).addEventListener("click", () => {
-  rawOutput = id === "raw";
-  $("raw").setAttribute("aria-pressed", String(rawOutput));
-  $("preview").setAttribute("aria-pressed", String(!rawOutput));
-  render();
-});
+for (const [id, view] of [["view-events", "events"], ["preview", "markdown"], ["raw", "raw"]]) {
+  $(id).addEventListener("click", () => {
+    outputView = view;
+    for (const [other, value] of [["view-events", "events"], ["preview", "markdown"], ["raw", "raw"]]) {
+      $(other).setAttribute("aria-pressed", String(value === view));
+    }
+    renderedOutput = undefined;
+    render();
+  });
+}
 $("stop").addEventListener("click", async () => {
   if (pending || !selectedId || !window.confirm(labels.confirmStop.replace("{id}", selectedId))) return;
   pending = true;
@@ -684,10 +889,8 @@ $("stop").addEventListener("click", async () => {
 
 if (!markdown) {
   mdOn = false;
-  rawOutput = true;
   $("md").hidden = true;
   $("preview").hidden = true;
-  $("raw").setAttribute("aria-pressed", "true");
 }
 if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
   motionOn = false;

@@ -42,7 +42,9 @@ test("background submission, session ownership, history and termination", async 
   assert.deepEqual(children[0].args.slice(children[0].args.indexOf("--print-timeout"), -2), ["--print-timeout", "3600s"]);
   controller.abort();
   assert.deepEqual(children[0].signals, []);
-  children[0].stdout.emit("data", Buffer.from("partial output"));
+  const step = (index, state, extra = {}) => JSON.stringify({ event: "step_update", step_update: { step_index: index, state, ...extra } }) + "\n";
+  children[0].stdout.emit("data", step(1, "ACTIVE", { step_type: "agent_response", text_delta: "partial " }));
+  children[0].stdout.emit("data", step(1, "ACTIVE", { step_type: "agent_response", text_delta: "output" }));
   assert.equal((await status(first.jobId)).stdout, "partial output");
   assert.equal((await status()).jobId, first.jobId);
   assert.equal((await execute({ action: "status", jobId: first.jobId }, { sessionId: "b" })).ok, false);

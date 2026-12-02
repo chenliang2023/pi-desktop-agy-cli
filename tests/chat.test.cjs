@@ -87,7 +87,7 @@ test("side-panel chat streams a multi-turn session and coexists with background 
   assert.equal(job.status, "running");
   assert.equal(children.length, 2);
   assert.ok(children[1].args.includes("--print"));
-  children[1].stdout.emit("data", Buffer.from("done"));
+  children[1].stdout.emit("data", Buffer.from('{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"done"}}\n'));
   children[1].emit("close", 0, null);
   assert.equal((await tool.execute({ action: "status", jobId: job.jobId }, { sessionId: "s1" })).status, "succeeded");
   assert.equal((await plugin.onPanelInvoke("agy.chat.state")).turns.length, 4);

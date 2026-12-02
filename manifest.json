@@ -2,19 +2,19 @@
   "schemaVersion": 1,
   "id": "local.agy-cli",
   "name": "AGY CLI",
-  "version": "0.4.0",
-  "description": "Chat with local AGY in the side panel, run background tasks, and inspect their results.",
+  "version": "0.5.0",
+  "description": "Chat with local AGY in the side panel and run background tasks that stream tool calls, timings and errors.",
   "author": "Local",
   "main": "main.js",
   "i18n": {
     "en": {
       "name": "AGY CLI",
-      "description": "Talk to the locally installed AGY CLI directly in the Antigravity side panel, run background development tasks with a selectable model and one proxy setting, and inspect results in a live task monitor.",
+      "description": "Talk to the locally installed AGY CLI directly in the Antigravity side panel, run background development tasks that stream tool calls, per-step timings and errors into a live timeline, with a selectable model and one proxy setting.",
       "safetyNotes": "Runs the local AGY executable only. It never starts an HTTP server or exposes your AGY account to other clients. AGY must be logged in locally first. Side-panel chat and Agent/ACP calls automatically approve AGY tool requests by default, including requests that can modify local files or configuration."
     },
     "zh-CN": {
       "name": "AGY CLI",
-      "description": "在右侧 Antigravity 面板里直接与本机 AGY 对话，同时后台跑开发任务、按 ID 查状态与结果。可选默认模型，单一代理设置。",
+      "description": "在右侧 Antigravity 面板里直接与本机 AGY 对话；后台任务的工具调用、参数、每步耗时和错误以事件流实时呈现。可选默认模型，单一代理设置。",
       "safetyNotes": "仅调用本机 AGY 可执行文件，不启动 HTTP 服务，也不向其他客户端暴露 AGY 账号。必须先在本机登录。侧栏对话与 Agent/ACP 调用默认自动批准 AGY 的工具请求，包括可能修改本地文件和配置的请求。"
     }
   },
@@ -25,7 +25,7 @@
   "permissions": ["agent.tool.register", "agent.prompt.inject", "ui.view"],
   "contributes": {
     "commands": [{ "id": "agy-cli.tasks", "title": "AGY: Antigravity Chat & Tasks", "keywords": ["AGY", "Antigravity", "chat", "对话", "任务", "监控"] }],
-    "views": [{ "id": "agy-cli-monitor", "title": "Antigravity", "icon": "terminal", "entry": "renderer/index.html", "order": 43 }],
+    "views": [{ "id": "agy-cli-monitor", "title": { "en": "Antigravity", "zh-CN": "Antigravity" }, "icon": "terminal", "entry": "renderer/index.html", "order": 43 }],
     "settings": [
       {
         "key": "model",
@@ -72,7 +72,7 @@
     "skills": [
       {
         "name": "agy-operations",
-        "description": "Chat with local AGY in the side panel, run background development tasks, and check, report, or stop jobs by ID.",
+        "description": "Chat with local AGY in the side panel, run background development tasks, and read or stop their streamed tool calls, timings and errors by job ID.",
         "path": "skills/agy-operations.md"
       }
     ]

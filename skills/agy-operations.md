@@ -1,6 +1,6 @@
 ---
 name: agy-operations
-description: Chat with local AGY in the side panel, run local AGY development tasks, check their progress or results by job ID, and perform supported AGY operations.
+description: Chat with local AGY in the side panel, run local AGY development tasks, read their streamed tool calls, timings and errors by job ID, and perform supported AGY operations.
 ---
 
 # AGY 操作指南
@@ -15,13 +15,24 @@ description: Chat with local AGY in the side panel, run local AGY development ta
 - `timeoutSeconds` 控制子进程时限（1–3600 秒，`run` 默认 3600，其他命令默认 600）。`printTimeout` 控制 AGY 单轮时限（1–21600 秒，`run` 未指定时与 `timeoutSeconds` 一致）；先到的限制生效。其他同步命令仍受宿主约 110 秒预算约束。
 - 同一插件实例一次只跑一个后台任务。侧栏对话是独立进程，可与后台任务同时进行。
 
+## 流式任务事件
+
+`run`、`continue`、`conversation`、`prompt-interactive` 默认加 `--output-format stream-json`，AGY 边跑边发事件，插件解析成时间线：
+
+- 每条事件带 `kind`（`init` / `tool` / `message` / `error` / `stderr` / `result` / `exit` / `notice`）、`title`、`state`（`ACTIVE` / `DONE` / `ERROR`）、`seq` 和时间戳。工具事件另带 `args`（AGY 的工具参数）、`output`（工具返回）、`durationSeconds`（AGY 报告的该步耗时）。
+- `status` 返回 `events`、`eventCount`、`toolCount`、`errorCount`、`usage`、`reported`，`text` 里附 `[events]` 摘要。传 `since: <上次最大 seq>` 只取新事件；不传则给完整时间线。
+- 汇报进度时按事件说事实：调了哪个工具、参数是什么、耗时多少、哪一步报错。不要编百分比。同一步骤的多次增量会合并成一条，只保留最新状态。
+- 事件日志上限 400 条，超出后丢弃最早的并累加 `droppedEvents`；工具输出和参数按长度截断并做凭据脱敏。
+- 传 `outputFormat: "text"` 或 `"json"` 可关闭事件流，退回整段输出。`models`、`help` 等子命令不受影响，仍是原生输出。
+- AGY 报告 `result.status = ERROR` 时任务判为 `failed`，即使进程退出码为 0。
+
 ## 查询后台任务
 
 用户问“AGY 任务还在跑吗”“进度怎样”“结果出来了吗”时，先调用 `status` 读取实际状态。查询不会启动或停止任务。
 
 - 已知 ID：`{"action":"status","jobId":"<run 返回的实际 jobId>"}`。启动后先把真实 `jobId` 告诉用户；`run` 返回 ID 不等于任务已完成。
 - 没有 ID：`{"action":"status"}`，优先查当前会话正在运行的任务，否则查最近结束的任务。返回 `idle` 表示本会话没有任务记录；查不到指定 ID 时，不要猜测结果或重新提交。
-- `starting`、`running`、`stopping` 都还没结束。报告状态、已用时间和可见输出，不编进度百分比，也不密集轮询。`succeeded` 后汇报结果，涉及文件时核对交付物；`failed`、`timed_out`、`stopped`、`aborted` 按实际状态汇报，必要时附退出码、错误或 `stderr`。`ok: true` 只表示查询成功。
+- `starting`、`running`、`stopping` 都还没结束。按事件流报告实际进展：正在跑哪个工具、已完成哪些步骤、各步耗时、有没有报错；不编进度百分比，也不密集轮询。`succeeded` 后汇报结果，涉及文件时核对交付物；`failed`、`timed_out`、`stopped`、`aborted` 按实际状态汇报，必要时附退出码、错误事件或 `stderr`。`ok: true` 只表示查询成功。
 - 用户明确要求停止时，用确切 ID 调 `stop`，再用同一 ID 查询是否真的停下。聊天只能查、停本会话任务；命令面板的 **AGY: Antigravity Chat & Tasks** 会打开右侧 **Antigravity** 页签，显示整个插件实例的任务。
 - 关闭侧栏不会停任务。插件重载、卸载或退出 PI-Desktop 后不续跑；最近 20 条已结束任务只保留在内存中。
 
@@ -39,7 +50,7 @@ description: Chat with local AGY in the side panel, run local AGY development ta
 
 | `action` | 原生入口或用途 | 专用参数 |
 | --- | --- | --- |
-| `run` | `agy --print`，后台返回任务 ID | 必填 `prompt`；另见会话参数 |
+| `run` | `agy --print`，后台返回任务 ID，默认流式事件 | 必填 `prompt`；另见会话参数 |
 | `prompt-interactive` | `agy --prompt-interactive` | 必填 `prompt`；另见会话参数；无交互终端时不要用它等待后续输入 |
 | `continue` | `agy --continue` | 会话参数；不接收新 `prompt` |
 | `conversation` | `agy --conversation` | 必填 `conversationId`；另见会话参数 |
@@ -67,7 +78,7 @@ description: Chat with local AGY in the side panel, run local AGY development ta
 | `remote-stop` | `agy remote-control stop` | 无 |
 | `mic-serve` | `agy mic-serve` | 无；涉及麦克风，不能作为常规诊断启动 |
 | `acp` | `agy acp` | 见 ACP 参数；本工具不提供交互式 ACP stdin，登录和持久 ACP 客户端使用本机终端 |
-| `status` | 插件任务状态及输出 | `jobId`；不传则查当前会话最近的任务 |
+| `status` | 插件任务状态、事件时间线及输出 | `jobId`（不传则查当前会话最近的任务）、`since`（只取该 seq 之后的新事件） |
 | `stop` | 请求停止任务 | 必填 `jobId`；只停止获得授权的任务 |
 
 所有启动进程的动作可用 `timeoutSeconds`。安装、更新、配置修改和远程服务操作须与用户明确授权的范围一致。路径参数以当前工作区为基准，插件检查路径是否在工作区内，但工作目录不是 AGY 的系统权限隔离边界。
@@ -75,7 +86,7 @@ description: Chat with local AGY in the side panel, run local AGY development ta
 ## 会话参数
 
 - 字符串：`model`、`agent`、`project`、`logFile`；`jsonSchema` 和 `settingsJson` 是合法 JSON 字符串，分别对应 `--json-schema` 和 `--settings`。
-- 枚举：`effort`（`low` / `medium` / `high` / `xhigh` / `max`）、`mode`（`accept-edits` / `auto` / `plan`）、`outputFormat`（`text` / `json` / `stream-json`）、`inputFormat`（`text` / `stream-json`）。插件不提供 NDJSON 输入流，不要用 `inputFormat: "stream-json"` 发普通任务。
+- 枚举：`effort`（`low` / `medium` / `high` / `xhigh` / `max`）、`mode`（`accept-edits` / `auto` / `plan`）、`outputFormat`（`text` / `json` / `stream-json`，打印类任务默认 `stream-json`）、`inputFormat`（`text` / `stream-json`）。插件不提供 NDJSON 输入流，不要用 `inputFormat: "stream-json"` 发普通任务。
 - 路径数组：`addDir`。布尔值：`sandbox`、`remoteAgent`、`remoteControl`、`disableSlashCommands`、`dangerouslySkipPermissions`。代码还识别 `newProject`，但当前工具 schema 未声明它，不把它当作可用工具参数。
 - 整数：`printTimeout`（秒）。
 

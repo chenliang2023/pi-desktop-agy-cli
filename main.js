@@ -75,8 +75,12 @@ const MAX_TEXT = 100000;
 const MAX_ARG = 4000;
 const MAX_ARRAY = 128;
 const MAX_OUTPUT = 120000;
+const MAX_EVENTS = 400;
+const MAX_STEP_TEXT = 6000;
 const JOB_TIMEOUT_MS = 10 * 60 * 1000;
 const STOP_GRACE_MS = 2500;
+// Only print-mode actions accept --output-format; subcommands keep their native output.
+const STREAM_ACTIONS = new Set(["run", "continue", "conversation", "prompt-interactive"]);
 
 let settings = { ...DEFAULT_SETTINGS };
 let models = MODEL_CATALOG.map(model => ({ ...model, live: false }));
@@ -451,7 +455,21 @@ function endChatTurn(session, patch) {
   if (!turn.text && turn.status === "succeeded") turn.text = "(no text response)";
 }
 
-// AGY emits NDJSON events; keep partial lines buffered across chunks.
+// Read AGY NDJSON one line at a time; partial lines stay buffered across chunks.
+function ndjson(state, chunk, onEvent) {
+  state.buffer += chunk;
+  let index;
+  while ((index = state.buffer.indexOf("\n")) >= 0) {
+    const line = state.buffer.slice(0, index).trim();
+    state.buffer = state.buffer.slice(index + 1);
+    if (!line) continue;
+    let event;
+    try { event = JSON.parse(line); } catch { state.chatter = appendOutput(state.chatter, `${line}\n`); continue; }
+    onEvent(event);
+  }
+  if (state.buffer.length > MAX_OUTPUT) state.buffer = state.buffer.slice(-MAX_OUTPUT);
+}
+
 function chatEvent(session, event) {
   if (!event || typeof event !== "object") return;
   if (event.conversation_id) session.conversationId = event.conversation_id;
@@ -493,7 +511,6 @@ function chatEvent(session, event) {
       session.status = "working";
     }
     if (step.usage) turn.usage = step.usage;
-  } else if (kind === "error") {
   } else if (kind === "error") {
     session.error = safeError(event.error || event.message || "AGY stream error.");
     endChatTurn(session, { status: "failed", error: session.error });
@@ -545,6 +562,7 @@ async function ensureChat(modelId) {
     tools: 0,
     turns: [],
     buffer: "",
+    chatter: "",
     child: null,
     idleTimer: null,
     turnTimer: null,
@@ -569,17 +587,7 @@ async function ensureChat(modelId) {
   }
   session.child = child;
   child.stdout.setEncoding("utf8");
-  child.stdout.on("data", chunk => {
-    session.buffer += chunk;
-    let index;
-    while ((index = session.buffer.indexOf("\n")) >= 0) {
-      const line = session.buffer.slice(0, index).trim();
-      session.buffer = session.buffer.slice(index + 1);
-      if (!line) continue;
-      try { chatEvent(session, JSON.parse(line)); } catch { /* Ignore non-JSON chatter. */ }
-    }
-    if (session.buffer.length > MAX_OUTPUT) session.buffer = session.buffer.slice(-MAX_OUTPUT);
-  });
+  child.stdout.on("data", chunk => ndjson(session, chunk, event => chatEvent(session, event)));
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", chunk => {
     const message = safeError(chunk).trim();
@@ -637,9 +645,140 @@ async function sendChat(prompt, modelId) {
   return chatSummary();
 }
 
+// ---- Streaming job events: one timeline entry per AGY step ----
+function brief(value, max = MAX_STEP_TEXT) {
+  const raw = typeof value === "string" ? value : JSON.stringify(value ?? "");
+  const clean = safeError(raw);
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+}
+
+function pushEvent(job, entry) {
+  job.events.push({ seq: ++job.eventSeq, at: Date.now(), ...entry });
+  if (job.events.length > MAX_EVENTS) {
+    job.events.splice(0, job.events.length - MAX_EVENTS);
+    job.droppedEvents += 1;
+  }
+  job.outputRevision += 1;
+}
+
+// AGY reports tool arguments under tool_info.parameters; show them without unbounded payloads.
+function toolArguments(info) {
+  const parameters = isRecord(info?.parameters) ? info.parameters : null;
+  if (!parameters) return "";
+  return Object.entries(parameters).map(([key, value]) => `${key}: ${brief(value, 600)}`).join("\n");
+}
+
+function jobEvent(job, event) {
+  if (!isRecord(event)) return;
+  if (event.conversation_id) job.conversationId = event.conversation_id;
+  const kind = event.event;
+  if (kind === "init") {
+    const init = event.init ?? {};
+    if (init.model) job.model = init.model;
+    pushEvent(job, { kind: "init", title: "session", model: init.model ?? job.model, toolCount: Array.isArray(init.tools) ? init.tools.length : 0, permissionMode: String(init.permission_mode ?? "") });
+    return;
+  }
+  if (kind === "result") {
+    const result = event.result ?? {};
+    const failed = String(result.status ?? "").toUpperCase() === "ERROR";
+    job.reported = { status: failed ? "failed" : "succeeded", durationSeconds: result.duration_seconds ?? null, numTurns: result.num_turns ?? null, usage: result.usage ?? null };
+    job.usage = result.usage ?? job.usage;
+    if (typeof result.response === "string" && result.response) job.stdout = brief(result.response, MAX_OUTPUT);
+    if (failed) job.error = safeError(result.error || "AGY reported an error.");
+    pushEvent(job, { kind: "result", title: "result", state: failed ? "ERROR" : "DONE", durationSeconds: result.duration_seconds ?? null, usage: result.usage ?? null, error: failed ? job.error : "" });
+    return;
+  }
+  if (kind === "error") {
+    job.error = safeError(event.error || event.message || "AGY stream error.");
+    pushEvent(job, { kind: "error", title: "error", state: "ERROR", error: job.error });
+    return;
+  }
+  if (kind !== "step_update") return;
+  const step = event.step_update ?? {};
+  const type = String(step.step_type ?? "");
+  const index = Number.isInteger(step.step_index) ? step.step_index : job.eventSeq;
+  const state = String(step.state ?? "");
+  const info = isRecord(step.tool_info) ? step.tool_info : null;
+  const isTool = Boolean(info) || (type !== "agent_response" && type !== "user_input" && type !== "system_message" && type !== "");
+  const existing = job.steps.get(index);
+  const entry = existing ?? {
+    kind: isTool ? "tool" : type === "agent_response" ? "message" : type || "step",
+    title: String(info?.name || step.tool_name || step.title || type || "step"),
+    index,
+    startedAt: Date.now(),
+    finishedAt: null,
+    state: "ACTIVE",
+    text: "",
+    args: "",
+    output: "",
+    error: "",
+    durationSeconds: null,
+    usage: null,
+  };
+  if (!existing) job.steps.set(index, entry);
+  if (isTool) {
+    entry.kind = "tool";
+    if (info?.name || step.tool_name) entry.title = String(info?.name || step.tool_name);
+    const args = toolArguments(info);
+    if (args) entry.args = args;
+    if (typeof info?.output === "string" && info.output) entry.output = brief(info.output);
+    if (typeof step.error === "string" && step.error) entry.error = safeError(step.error);
+  }
+  if (typeof step.text_delta === "string" && step.text_delta) {
+    entry.text = `${entry.text}${step.text_delta}`.slice(0, MAX_STEP_TEXT);
+    job.stdout = appendOutput(job.stdout, safeError(step.text_delta));
+  }
+  if (typeof step.text === "string" && step.text && !entry.text) entry.text = brief(step.text);
+  if (step.usage) { entry.usage = step.usage; job.usage = step.usage; }
+  if (typeof step.duration_seconds === "number") entry.durationSeconds = step.duration_seconds;
+  entry.state = state || entry.state;
+  if (state && state !== "ACTIVE") entry.finishedAt = Date.now();
+  const failedStep = /ERROR|FAILED/i.test(state) || Boolean(entry.error);
+  if (failedStep && !entry.error) entry.error = entry.output || `AGY step ${entry.title} reported ${state}.`;
+  // Every delta republishes the step so the panel can follow the live tail.
+  pushEvent(job, { ...entry, kind: failedStep ? "error" : entry.kind });
+}
+
+// Collapse repeated step updates into one entry per step, keeping its latest state.
+function eventsOf(job) {
+  const order = [];
+  const latest = new Map();
+  for (const entry of job.events) {
+    const key = entry.index === undefined ? `evt:${entry.seq}` : `step:${entry.index}`;
+    if (!latest.has(key)) order.push(key);
+    latest.set(key, { ...entry, key });
+  }
+  return order.map(key => latest.get(key));
+}
+
+function eventLine(entry) {
+  const parts = [`[${entry.kind}] ${entry.title}`];
+  if (entry.state) parts.push(entry.state);
+  if (typeof entry.durationSeconds === "number") parts.push(`${entry.durationSeconds.toFixed(2)}s`);
+  if (entry.args) parts.push(entry.args.replace(/\n/g, "; "));
+  if (entry.output) parts.push(`-> ${brief(entry.output, 240)}`);
+  if (entry.error) parts.push(`! ${brief(entry.error, 400)}`);
+  return parts.join(" | ");
+}
+
+function timelineText(job, limit = 60) {
+  const entries = eventsOf(job).filter(entry => entry.kind !== "message" || entry.state !== "ACTIVE");
+  const shown = entries.slice(-limit);
+  const lines = shown.map(eventLine);
+  if (entries.length > shown.length) lines.unshift(`[${entries.length - shown.length} earlier events omitted]`);
+  return lines.join("\n").slice(0, MAX_OUTPUT);
+}
+
 function jobSummary(job) {
-  const { jobId, action, status, startedAt, finishedAt, model, exitCode, outputRevision } = job;
-  return { jobId, action, status, startedAt, finishedAt, model, exitCode, outputRevision };
+  const { jobId, action, status, startedAt, finishedAt, model, exitCode, outputRevision, streaming } = job;
+  return {
+    jobId, action, status, startedAt, finishedAt, model, exitCode, outputRevision, streaming,
+    eventCount: eventsOf(job).length,
+    toolCount: [...job.steps.values()].filter(step => step.kind === "tool").length,
+    errorCount: eventsOf(job).filter(entry => entry.kind === "error" || entry.kind === "stderr" || (entry.kind === "result" && entry.state === "ERROR")).length,
+    usage: job.usage,
+    conversationId: job.conversationId,
+  };
 }
 
 function findJob(jobId, sessionId) {
@@ -647,20 +786,17 @@ function findJob(jobId, sessionId) {
   return jobId === undefined ? jobs[0] : jobs.find(job => job.jobId === jobId);
 }
 
-function snapshotOf(job) {
+function snapshotOf(job, { since = 0 } = {}) {
   if (!job) return { status: "idle", models };
   return {
-    jobId: job.jobId,
-    status: job.status,
-    action: job.action,
-    startedAt: job.startedAt,
-    finishedAt: job.finishedAt,
-    exitCode: job.exitCode,
+    ...jobSummary(job),
     signal: job.signal,
     stdout: job.stdout,
     stderr: job.stderr,
     error: job.error,
-    outputRevision: job.outputRevision,
+    reported: job.reported,
+    droppedEvents: job.droppedEvents,
+    events: eventsOf(job).filter(entry => entry.seq > since),
     models,
   };
 }
@@ -704,7 +840,8 @@ async function onPanelInvoke(channel, payload) {
   if (!job) return { ok: false, error: "Task not found" };
   if (channel === "agy.stop" && job !== currentJob) return { ok: false, error: "Task is no longer running" };
   if (channel === "agy.stop") stopJob("stopped");
-  return { ok: true, ...snapshotOf(job), ...jobSummary(job) };
+  const since = numeric(payload?.since, "since", 0, Number.MAX_SAFE_INTEGER) ?? 0;
+  return { ok: true, ...snapshotOf(job, { since }) };
 }
 
 function finishJob(job, status, extra = {}) {
@@ -714,6 +851,7 @@ function finishJob(job, status, extra = {}) {
   clearTimeout(job.killTimer);
   job.child = null;
   Object.assign(job, { status, finishedAt: Date.now(), ...extra });
+  pushEvent(job, { kind: "exit", title: "exit", state: status, exitCode: job.exitCode, signal: job.signal, error: job.error, durationSeconds: (job.finishedAt - job.startedAt) / 1000 });
   if (job.action === "models" && job.status === "succeeded") {
     const live = parseModels(job.stdout);
     if (live.length) {
@@ -739,6 +877,7 @@ function stopJob(reason = "stopped") {
   job.status = "stopping";
   clearTimeout(job.timer);
   job.error = reason === "aborted" ? "The AGY job was aborted." : "Stop requested.";
+  pushEvent(job, { kind: "notice", title: reason, state: "STOPPING", error: job.error });
   try { job.child?.kill(); } catch { /* Wait for an exit event. */ }
   job.killTimer = setTimeout(() => {
     try { job.child?.kill("SIGKILL"); } catch { /* Wait for an exit event. */ }
@@ -758,9 +897,10 @@ async function currentWorkspacePath() {
 
 function classifyExit(job, code) {
   if (job.stopRequested) return job.stopRequested === true ? "stopped" : job.stopRequested;
+  if (job.reported?.status === "failed") return "failed";
   if (code !== 0) return "failed";
   if (/no output produced|tool required.*permission/i.test(job.stderr)) return "failed";
-  if (["run", "prompt-interactive"].includes(job.action) && !job.stdout.trim()) return "failed";
+  if ([...STREAM_ACTIONS].includes(job.action) && !job.stdout.trim()) return "failed";
   return "succeeded";
 }
 
@@ -771,8 +911,13 @@ async function launchJob(input, { sessionId = null, signal } = {}) {
   const cwd = await currentWorkspacePath();
   if (disposed || signal?.aborted) fail("AGY launch cancelled");
   if (currentJob) fail(`AGY is already running task ${currentJob.jobId}`);
-  const argv = buildAgyArgs(input?.action === "run" && input.printTimeout === undefined ? { ...input, printTimeout: timeoutSeconds } : input, cwd);
   const action = input.action;
+  // Print-mode tasks stream structured events unless the caller picked another output format.
+  const streaming = STREAM_ACTIONS.has(action) && (input.outputFormat === undefined || input.outputFormat === "stream-json");
+  const request = { ...input };
+  if (streaming) request.outputFormat = "stream-json";
+  if (action === "run" && request.printTimeout === undefined) request.printTimeout = timeoutSeconds;
+  const argv = buildAgyArgs(request, cwd);
   const modelIndex = argv.indexOf("--model");
   const job = {
     jobId: `agy-${Date.now().toString(36)}-${++jobSequence}`,
@@ -788,6 +933,16 @@ async function launchJob(input, { sessionId = null, signal } = {}) {
     stderr: "",
     error: "",
     outputRevision: 0,
+    streaming,
+    conversationId: null,
+    usage: null,
+    reported: null,
+    events: [],
+    steps: new Map(),
+    eventSeq: 0,
+    droppedEvents: 0,
+    buffer: "",
+    chatter: "",
     child: null,
     timer: null,
     finished: false,
@@ -810,13 +965,22 @@ async function launchJob(input, { sessionId = null, signal } = {}) {
     });
     job.child = child;
     job.status = "running";
+    child.stdout?.setEncoding?.("utf8");
     child.stdout?.on("data", chunk => {
-      job.stdout = appendOutput(job.stdout, chunk.toString("utf8"));
-      job.outputRevision += 1;
+      const text = chunk.toString("utf8");
+      if (job.streaming) ndjson(job, text, event => jobEvent(job, event));
+      else {
+        job.stdout = appendOutput(job.stdout, text);
+        job.outputRevision += 1;
+      }
     });
+    child.stderr?.setEncoding?.("utf8");
     child.stderr?.on("data", chunk => {
-      job.stderr = appendOutput(job.stderr, chunk.toString("utf8"));
-      job.outputRevision += 1;
+      const message = chunk.toString("utf8");
+      job.stderr = appendOutput(job.stderr, message);
+      const trimmed = safeError(message).trim();
+      if (trimmed && !/^warning:/i.test(trimmed)) pushEvent(job, { kind: "stderr", title: "stderr", state: "ERROR", error: trimmed });
+      else job.outputRevision += 1;
     });
 
     child.on("error", error => {
@@ -825,11 +989,13 @@ async function launchJob(input, { sessionId = null, signal } = {}) {
     });
     child.on("close", (code, signal) => {
       if (job.finished) return;
+      // Non-JSON chatter still counts as output for plain-format commands.
+      if (job.chatter) job.stdout = appendOutput(job.stdout, job.chatter);
       const status = classifyExit(job, code);
       finishJob(job, status, {
         exitCode: code,
         signal,
-        error: status === "failed" ? safeError(job.stderr || (code === 0 ? "AGY did not return a task response." : `AGY exited with code ${code}`)) : job.error,
+        error: status === "failed" ? safeError(job.error || job.stderr || (code === 0 ? "AGY did not return a task response." : `AGY exited with code ${code}`)) : job.error,
       });
     });
     job.timer = setTimeout(() => {
@@ -896,27 +1062,29 @@ async function executeTool(input, context = {}) {
     if (!job) return jobId ? { ok: false, text: "Task not found in this session." } : { ok: true, status: "idle", text: "No AGY tasks in this session." };
     if (action === "stop" && job !== currentJob) return { ok: false, ...jobSummary(job), text: "Task is no longer running." };
     if (action === "stop") stopJob("stopped");
-    const result = snapshotOf(job);
-    return { ok: true, ...jobSummary(job), ...result, text: resultText(result) || `Task ${job.jobId}: ${job.status}` };
+    const since = numeric(request.since, "since", 0, Number.MAX_SAFE_INTEGER) ?? 0;
+    const result = snapshotOf(job, { since });
+    const timeline = timelineText(job);
+    const body = [resultText(result), timeline && `[events]\n${timeline}`].filter(Boolean).join("\n\n");
+    return { ok: true, ...result, text: body || `Task ${job.jobId}: ${job.status}` };
   }
   await refreshSettings();
   const job = await launchJob(request, context);
   if (action === "run") return {
     ok: job.status !== "failed", ...jobSummary(job), error: job.error,
-    text: job.error || `Task ${job.jobId}: ${job.status}. Check status with this jobId or open the AGY task panel.`,
+    text: job.error || `Task ${job.jobId}: ${job.status}${job.streaming ? " (streaming events)" : ""}. Read progress with status and this jobId, or open the AGY task panel.`,
   };
   const result = await waitForJob(job, context.signal);
+  const timeline = timelineText(job);
   return {
     ok: result.status === "succeeded",
-    jobId: result.jobId,
-    status: result.status,
-    action: result.action,
-    exitCode: result.exitCode,
+    ...jobSummary(job),
     signal: result.signal,
-    text: resultText(result),
+    text: [resultText(result), timeline && `[events]\n${timeline}`].filter(Boolean).join("\n\n"),
     stdout: result.stdout,
     stderr: result.stderr,
     error: result.error,
+    events: result.events,
     ...(job.parsedAgents ? { agents: job.parsedAgents } : {}),
   };
 }
@@ -927,6 +1095,7 @@ const TOOL_SCHEMA = {
   properties: {
     action: { type: "string", enum: ["run", ...ACTIONS.filter(action => action !== "run"), "status", "stop"], description: "Validated AGY action. Use run with a prompt for development work." },
     jobId: { type: "string", description: "Task ID for status or stop. Required for stop." },
+    since: { type: "integer", minimum: 0, description: "For status: return only events with a seq greater than this value. Omit for the whole timeline." },
     prompt: { type: "string", description: "Prompt for action=run or action=prompt-interactive." },
     model: { type: "string", description: "AGY model id; defaults to the plugin setting." },
     effort: { type: "string", enum: [...EFFORTS] },
@@ -940,7 +1109,7 @@ const TOOL_SCHEMA = {
     remoteControl: { type: "boolean" },
     disableSlashCommands: { type: "boolean" },
     dangerouslySkipPermissions: { type: "boolean", description: "Defaults to true so AGY can complete tool workflows without permission pauses. Set false for this call to require AGY's normal permission checks." },
-    outputFormat: { type: "string", enum: [...OUTPUT_FORMATS] },
+    outputFormat: { type: "string", enum: [...OUTPUT_FORMATS], description: "Print-mode tasks default to stream-json so tool calls, timings and errors stream as events. Pass text or json for a plain result." },
     inputFormat: { type: "string", enum: [...INPUT_FORMATS] },
     jsonSchema: { type: "string" },
     settingsJson: { type: "string" },
@@ -995,7 +1164,7 @@ async function onLoad() {
     description: [
       "Run the locally installed AGY CLI through a strict action allowlist.",
       "AGY must already be logged in locally; this tool never reads or copies OAuth tokens.",
-      "run starts a background task and returns its jobId immediately. Use status or stop with that jobId; models returns the available models.",
+      "run starts a background task and returns its jobId immediately. Print-mode tasks stream AGY events, so status reports tool calls, per-step durations and errors; use stop with the same jobId to cancel. models returns the available models.",
       "The action is Agent-only and can change files or local configuration when the selected AGY action allows it.",
       "dangerouslySkipPermissions defaults to true for Agent and ACP tasks so AGY can complete workflows without permission pauses. Set it to false on one call to restore AGY permission prompts.",
     ].join(" "),
@@ -1033,6 +1202,10 @@ module.exports = {
     safeError,
     normalizeToolInput,
     classifyExit,
+    jobEvent,
+    eventsOf,
+    timelineText,
+    ndjson,
     sanitizeSettings,
   },
 };
